@@ -113,10 +113,10 @@ Sync details:
 - Spotify's state is the current track or episode URI, play/pause, position and
   duration, read from the web player's DOM. The host sends state when the track
   or play state changes, when a seek is detected, and every 2 seconds. The
-  listener navigates to the track page with a link click (keeping the page and
-  its autoplay permission alive), presses play/pause, and seeks when it drifts
-  more than 5 seconds from the host. Ads and idle states are not applied; sync
-  resumes when music comes back.
+  listener navigates to the track page through Spotify's client-side router
+  (keeping the page and its playback permission alive), presses play/pause, and
+  seeks when it drifts more than 5 seconds from the host. Ads and idle states
+  are not applied; sync resumes when music comes back.
 
 ## Develop
 
@@ -186,9 +186,10 @@ unpacked ignores them.
 - The listener's own queue, shuffle and repeat settings are not changed; only
   the current track, play/pause and playback position are mirrored. Spotify
   podcasts use the same track mechanics but are less tested than music tracks.
-- Spotify track changes navigate the listener to the track page, which resets
-  Spotify's own autoplay permission on some browsers; if audio does not start,
-  the **Tap to start Spotify** button (or a click anywhere on the page) appears.
+- Spotify track changes route the listener to the track page in place. If
+  Spotify falls back to a full page load or the browser blocks autoplay, the
+  **Tap to start Spotify** button (or a click anywhere on the page) starts
+  playback.
 
 ## Troubleshooting
 

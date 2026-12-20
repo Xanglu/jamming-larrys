@@ -78,14 +78,13 @@ function loggedIn() {
   return !/preview of spotify/i.test(player.textContent || '');
 }
 
-function trackLink() {
+function trackTitleLink() {
   const player = bar();
   if (!player) return null;
   return (
-    player.querySelector('a[data-testid="context-item-link"][href*="/track/"]') ||
-    player.querySelector('a[data-testid="context-item-link"][href*="/episode/"]') ||
-    player.querySelector('a[href^="/track/"]') ||
-    player.querySelector('a[href^="/episode/"]')
+    player.querySelector('a[data-testid="context-item-link"]') ||
+    player.querySelector('[data-testid="context-item-info-title"] a') ||
+    player.querySelector('a[href^="/track/"], a[href^="/episode/"]')
   );
 }
 
@@ -94,16 +93,164 @@ function uriFromPath(path) {
   return match ? `${match[1]}:${match[2]}` : '';
 }
 
+function uriFromSpotifyUri(value) {
+  const match = String(value || '').match(/^spotify:(track|episode):([A-Za-z0-9]+)$/);
+  return match ? `${match[1]}:${match[2]}` : '';
+}
+
 function uriFromHref(href) {
   try {
-    return uriFromPath(new URL(href, location.origin).pathname);
+    const url = new URL(href, location.origin);
+    return uriFromPath(url.pathname) || uriFromSpotifyUri(url.searchParams.get('uri'));
   } catch {
     return '';
   }
 }
 
+function cleanText(value) {
+  return String(value || '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+function widgetTitleMeta() {
+  const widget = bar()?.querySelector('[data-testid="now-playing-widget-v2"]');
+  const label = widget?.getAttribute('aria-label') || '';
+  const match = label.match(/^Now playing:\s*(.+?)\s+by\s+(.+)$/i);
+  return match ? {title: match[1].trim(), artist: match[2].trim()} : {title: '', artist: ''};
+}
+
+function trackMeta() {
+  const player = bar();
+  if (!player) return {title: '', artist: ''};
+  const link = trackTitleLink();
+  const fromLabel = widgetTitleMeta();
+  let media = null;
+  try {
+    media = navigator.mediaSession?.metadata || null;
+  } catch {
+    media = null;
+  }
+  const titleEl = player.querySelector('[data-testid="context-item-info-title"]');
+  const artistEl = player.querySelector(
+    '[data-testid="context-item-info-artist"], [data-testid="context-item-info-subtitles"], ' +
+      '[data-testid="now-playing-widget-v2-byline"]',
+  );
+  let title =
+    titleEl?.textContent?.trim() ||
+    link?.textContent?.trim() ||
+    fromLabel.title ||
+    media?.title ||
+    '';
+  let artist = artistEl?.textContent?.trim() || fromLabel.artist || media?.artist || '';
+
+  if (!artist && link) {
+    // The link's accessible name is sometimes "Song title • Artist".
+    const parts = (link.getAttribute('aria-label') || '').split(/\s*[·•]\s*/);
+    if (parts.length > 1) {
+      title = title || parts[0].trim();
+      artist = parts.slice(1).join(' · ').trim();
+    }
+  }
+  if (!artist) {
+    const artistLink = player.querySelector('a[href^="/artist/"]');
+    if (artistLink) artist = artistLink.textContent.trim();
+  }
+
+  return {title: title.slice(0, 160), artist: artist.slice(0, 160)};
+}
+
+// The now-playing bar's title link points at the track's album, not the
+// track. Find the track id from whichever DOM element actually has it:
+// the animated equaliser row while playing, the current track's row while
+// paused, the Now Playing view's context link, or the track page URL.
+function playingRowUri() {
+  const equaliser = document.querySelector(
+    '[data-testid="tracklist-row"] img[src*="equaliser"], [role="row"] img[src*="equaliser"]',
+  );
+  if (!equaliser) return '';
+  const row = equaliser.closest('[data-testid="tracklist-row"], [role="row"]');
+  const anchor = row?.querySelector(
+    'a[data-testid="internal-track-link"], a[href*="/track/"], a[href*="/episode/"]',
+  );
+  return uriFromHref(anchor?.getAttribute('href'));
+}
+
+function nowPlayingViewUri() {
+  const anchors = document.querySelectorAll(
+    'aside[aria-label="Now playing view"] a[href], [data-testid="now-playing-view"] a[href]',
+  );
+  for (const anchor of anchors) {
+    try {
+      const url = new URL(anchor.getAttribute('href'), location.origin);
+      const uri = uriFromSpotifyUri(url.searchParams.get('uri'));
+      if (uri) return uri;
+    } catch {
+      /* ignore malformed links */
+    }
+  }
+  return '';
+}
+
+function rowUriForMeta(meta) {
+  const wantedTitle = cleanText(meta.title);
+  if (!wantedTitle) return '';
+  const wantedArtist = cleanText(meta.artist);
+  let titleOnly = '';
+  const anchors = document.querySelectorAll(
+    'a[data-testid="internal-track-link"][href*="/track/"], ' +
+      'a[data-testid="internal-track-link"][href*="/episode/"], ' +
+      '[data-testid="tracklist-row"] a[href^="/track/"], ' +
+      '[data-testid="tracklist-row"] a[href^="/episode/"]',
+  );
+  for (const anchor of anchors) {
+    if (cleanText(anchor.textContent) !== wantedTitle) continue;
+    const uri = uriFromHref(anchor.getAttribute('href'));
+    if (!uri) continue;
+    const row = anchor.closest('[data-testid="tracklist-row"], [role="row"]');
+    const rowText = cleanText(row?.innerText || anchor.parentElement?.textContent || '');
+    if (!wantedArtist || rowText.includes(wantedArtist)) return uri;
+    if (!titleOnly) titleOnly = uri;
+  }
+  return titleOnly;
+}
+
+function pageHeadingMatches(meta) {
+  const wanted = cleanText(meta.title);
+  if (!wanted) return false;
+  const headings = document.querySelectorAll(
+    'main h1, [data-testid="entityTitle"] h1, [data-testid="entityTitle"]',
+  );
+  for (const heading of headings) {
+    const text = cleanText(heading.textContent);
+    if (!text) continue;
+    if (text === wanted) return true;
+    // Track titles often add suffixes like "- 2022 Remaster".
+    if (wanted.startsWith(`${text} `) || text.startsWith(`${wanted} `)) return true;
+  }
+  return false;
+}
+
 function currentUri() {
-  return uriFromHref(trackLink()?.getAttribute('href'));
+  const playing = playingRowUri();
+  if (playing) return playing;
+
+  const meta = trackMeta();
+  const page = pageUri();
+  if (page && meta.title) {
+    const heading = document.querySelector(
+      'main h1, [data-testid="entityTitle"] h1, [data-testid="entityTitle"]',
+    );
+    // On the track's own page its URL is authoritative. Other lists on the
+    // page can contain duplicate releases with the same title and artist.
+    if (!heading || pageHeadingMatches(meta)) return page;
+  }
+
+  const view = nowPlayingViewUri();
+  if (view) return view;
+
+  return rowUriForMeta(meta);
 }
 
 function pageUri() {
@@ -114,29 +261,6 @@ function uriPath(uri) {
   const [type, id] = String(uri || '').split(':');
   if ((type !== 'track' && type !== 'episode') || !id) return '';
   return `/${type}/${id}`;
-}
-
-function trackMeta() {
-  const player = bar();
-  const link = trackLink();
-  const titleEl = player?.querySelector('[data-testid="context-item-info-title"]');
-  const artistEl = player?.querySelector(
-    '[data-testid="context-item-info-artist"], [data-testid="context-item-info-subtitles"]',
-  );
-  let title = titleEl?.textContent?.trim() || '';
-  let artist = artistEl?.textContent?.trim() || '';
-
-  if (!title && link) title = link.textContent.trim();
-  if (!artist && link) {
-    // The link's accessible name is often "Song title • Artist".
-    const parts = (link.getAttribute('aria-label') || '').split(/\s*[·•]\s*/);
-    if (parts.length > 1) {
-      title = title || parts[0].trim();
-      artist = parts.slice(1).join(' · ').trim();
-    }
-  }
-
-  return {title: title.slice(0, 160), artist: artist.slice(0, 160)};
 }
 
 function isPlaying() {
@@ -453,27 +577,39 @@ function maybeNavigate(uri) {
   navigateTo(uri);
 }
 
+function headingText() {
+  const heading = document.querySelector(
+    'main h1, [data-testid="entityTitle"] h1, [data-testid="entityTitle"]',
+  );
+  return cleanText(heading?.textContent);
+}
+
 function navigateTo(uri) {
   const path = uriPath(uri);
   if (!path) return;
 
-  // Click a real link so Spotify's router changes pages in place. A full reload
-  // would discard the tab's autoplay permission and make the next track need a
-  // click. If no router handles it, the browser follows the link normally.
-  const anchor = document.createElement('a');
-  anchor.href = path;
-  anchor.style.display = 'none';
-  document.body.appendChild(anchor);
-  anchor.dispatchEvent(
-    new MouseEvent('click', {bubbles: true, cancelable: true, button: 0, view: window}),
-  );
-  anchor.remove();
+  // Change the URL and notify Spotify's client-side router. This keeps the
+  // document (and its autoplay permission) alive. Clicking a synthetic <a>
+  // makes Spotify fall back to a full page load, which loses that permission.
+  const beforeHeading = headingText();
+  try {
+    history.pushState({}, '', path);
+    window.dispatchEvent(new PopStateEvent('popstate', {state: history.state}));
+  } catch {
+    location.assign(path);
+    return;
+  }
 
   setTimeout(() => {
     if (S.role !== 'listener' || !S.remote || S.remote.uri !== uri) return;
-    if (pageUri() === uri) return;
-    location.assign(path);
-  }, 1500);
+    if (pageUri() !== uri) {
+      location.assign(path);
+      return;
+    }
+    const afterHeading = headingText();
+    const rendered = afterHeading && afterHeading !== beforeHeading;
+    if (!rendered) location.assign(path);
+  }, 1800);
 }
 
 function pagePlayButton() {
