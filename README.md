@@ -135,14 +135,24 @@ only needed when updating Trystero.
 
 ### Sharing it
 
-`npm run pack` writes a zip containing only the runtime files plus `INSTALL.txt`.
-The recipient unzips it, then:
+`npm run pack` builds browser-specific packages from the runtime files:
 
-- **Chrome:** turns on **Developer mode** in `chrome://extensions` and clicks
-  **Load unpacked** on the unzipped `jamming-larrys` folder.
-- **Firefox:** opens `about:debugging#/runtime/this-firefox`, clicks **Load
-  Temporary Add-on…**, and selects `manifest.json` inside the unzipped folder.
-  This lasts until Firefox restarts unless the build is signed.
+- `dist/chrome/jamming-larrys/` and `dist/jamming-larrys-v<version>-chrome.zip` —
+  unpacked and zipped Chrome builds.
+- `dist/firefox/jamming-larrys/` and `dist/jamming-larrys-v<version>-firefox.xpi` —
+  unpacked and packaged Firefox builds.
+- `dist/jamming-larrys-v<version>.zip` — a combined share bundle with a
+  top-level `jamming-larrys/` folder for either browser.
+
+To install a build:
+
+- **Chrome:** open `chrome://extensions`, turn on **Developer mode**, click
+  **Load unpacked**, and select `dist/chrome/jamming-larrys` (or unzip the
+  Chrome zip and select that folder).
+- **Firefox:** open `about:debugging#/runtime/this-firefox`, click **Load
+  Temporary Add-on…**, and select `dist/firefox/jamming-larrys/manifest.json`
+  (or the packaged `.xpi`). This lasts until Firefox restarts unless the build
+  is signed.
 
 The folder must stay where it is, because the browser loads the extension from
 it on every start.

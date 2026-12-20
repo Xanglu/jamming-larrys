@@ -7,8 +7,9 @@ No accounts of our own, no server.
 
 INSTALL — CHROME (OR EDGE / BRAVE)
 ----------------------------------
-1. Unzip this folder somewhere permanent. Chrome loads the extension from
-   this folder every time it starts, so do not delete or move it afterwards.
+1. Unzip this folder somewhere permanent (or unzip the provided Chrome zip
+   into one). Chrome loads the extension from this folder every time it starts,
+   so do not delete or move it afterwards.
 2. Open chrome://extensions in Chrome.
 3. Turn on "Developer mode" in the top-right corner.
 4. Click "Load unpacked" and pick this folder (the one containing manifest.json).
@@ -21,7 +22,8 @@ INSTALL — FIREFOX
 1. Unzip this folder somewhere permanent and keep it there.
 2. Open about:debugging#/runtime/this-firefox in Firefox.
 3. Click "Load Temporary Add-on…".
-4. Select manifest.json in this folder.
+4. Select manifest.json in this folder (or the packaged .xpi file if you were
+   given one).
 5. Optional: pin "Jamming Larrys" from the extensions menu.
 
 Requires Firefox 128 or newer. Firefox only loads unpacked add-ons temporarily:
