@@ -84,21 +84,28 @@ Notes:
 
 | Piece | Responsibility |
 | --- | --- |
-| `popup.html/js/css` | Create/join a room, show connection state, copy the invite. |
-| `background.js` | Message router. Runs as a Chrome MV3 service worker or a Firefox MV3 background event page. Routes messages between the popup, content scripts and the sync engine, keeps a watchdog alarm alive, and revives the room if the browser tears the engine down. |
-| `engine.js` | Shared WebRTC engine (Trystero/Nostr discovery + `RTCPeerConnection`). Used by Chrome's offscreen document and directly by Firefox's background page. |
+| `popup.html/js/css` | Create/join a room, show connection state and the host's site, copy the invite. |
+| `state.js` | Shared, dependency-free state selectors used by the popup and all three page scripts: listener lifecycle, stale-host detection, status wording, site labels and the tap-to-resume gate. Unit-tested with `npm test`. |
+| `background.js` | Message router. Runs as a Chrome MV3 service worker or a Firefox MV3 background event page. Routes messages between the popup, content scripts and the sync engine, serializes state and lifecycle transitions (start/stop/revive), keeps a watchdog alarm alive, records the host's site for the popup, and revives the room if the browser tears the engine down. |
+| `engine.js` | Shared WebRTC engine (Trystero/Nostr discovery + `RTCPeerConnection`) used by Chrome's offscreen document and directly by Firefox's background page. Guards overlapping joins, retries missing peer hellos, and ignores callbacks from superseded rooms. |
 | `compat.js` | Small shim that points `chrome` at the promise-based `browser` namespace where needed, so the same scripts run in both browsers. |
-| `offscreen.html/js` | Chrome only. Owns the WebRTC connection through `engine.js`, because MV3 service workers cannot use `RTCPeerConnection` (reasons: `WEB_RTC`, `AUDIO_PLAYBACK`). |
-| `content.js/css` | Runs on `youtube.com`. Reads the host's `<video>` element, applies the listener's state, corrects drift, enforces host control, renders the status pill. |
-| `content-radio.js/css` | Runs on `radio.garden`. Mirrors the tuned station and play/pause, snaps the listener back to the host's station, renders the same status pill. Station changes go through the station list or Radio Garden's Search page to keep playback running. |
-| `content-spotify.js/css` | Runs on `open.spotify.com`. Reads the web player's now-playing bar and progress slider, clicks its play/pause controls, navigates to the host's track/episode in place and corrects drift. No Spotify API or OAuth. |
+| `offscreen.html/js` | Chrome only. Owns the WebRTC connection through `engine.js`, because MV3 service workers cannot use `RTCPeerConnection` (reasons: `WEB_RTC`, `AUDIO_PLAYBACK`). Tags engine messages with the session generation so stale callbacks are ignored. |
+| `content.js/css` | Runs on `youtube.com`. Reads the host's `<video>` element, applies the listener's state, corrects drift, enforces host control, renders the status pill, and reports stale/reconnecting and cross-site states. |
+| `content-radio.js/css` | Runs on `radio.garden`. Mirrors the tuned station and play/pause, snaps the listener back to the host's station, renders the same status pill, and cancels pending navigation/retry timers when the session changes. Station changes go through the station list or Radio Garden's Search page to keep playback running. |
+| `content-spotify.js/css` | Runs on `open.spotify.com`. Reads the web player's now-playing bar and progress slider, clicks its play/pause controls, navigates to the host's track/episode in place, corrects drift, and reports stale/reconnecting and cross-site states. No Spotify API or OAuth. |
 | `rg-bridge.js` | Runs in the page's own world on `radio.garden` (`"world": "MAIN"`). Radio Garden plays through a detached `new Audio()`, invisible to content scripts, so this bridge captures that element and relays its state over `postMessage`. |
 | `vendor/trystero.bundle.js` | Bundled [Trystero](https://github.com/dmotz/trystero) (Nostr strategy) for serverless peer discovery. |
 
 Sync details:
 
 - The host sends a full state snapshot on play/pause/seek/rate changes and every
-  2 seconds as a heartbeat.
+  2 seconds as a heartbeat. The listener treats 10 seconds without a snapshot as
+  stale, shows **Reconnecting to host…**, stops correcting playback until the
+  next snapshot arrives, and resumes following automatically.
+- Each host snapshot names its site (`yt`, `rg` or `sp`). Pages report the host's
+  site to the background so the popup can show **Connected to the host · …** or
+  **Hosting on …**, and a listener whose tab is on another site is told where the
+  host is.
 - The listener stores the host's position with a local monotonic timestamp, so
   clock skew between machines does not matter.
 - Corrections: below 0.15 s drift nothing happens; up to 1.2 s the playback rate
@@ -125,7 +132,8 @@ npm install         # trystero + esbuild
 npm run build       # rebuild vendor/trystero.bundle.js
 npm run icons       # regenerate icons/ and keepalive.wav (Python + Pillow)
 npm run check       # syntax-check the extension scripts
-npm run pack        # build dist/jamming-larrys-v<version>.zip for sharing
+npm test            # unit-test the shared state selectors
+npm run pack        # build Chrome, Firefox and combined packages
 ```
 
 The extension itself has no build step for day-to-day edits: reload it from
@@ -207,6 +215,9 @@ unpacked ignores them.
   or reload the extension.
 - **“Role conflict”** — both people chose the same role. One should leave and
   rejoin with the other role.
+- **“Reconnecting to host…”** — the host's page has not sent a snapshot for 10
+  seconds. Keep the host tab open and away from sleep; following resumes when
+  the next heartbeat arrives.
 - **Connected but not syncing** — make sure both tabs are on the same site
   (`youtube.com/watch`, a `radio.garden` page with a station playing, or
   `open.spotify.com`), that the host has pressed play at least once, and for

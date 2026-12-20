@@ -25,6 +25,7 @@ let current = null;
 let busy = false;
 let pollTimer = 0;
 let view = 'cards'; // which idle panel is showing: 'cards' | 'join'
+const copyState = {room: null, until: 0, timer: 0};
 
 function randomCode() {
   const bytes = new Uint8Array(6);
@@ -60,25 +61,30 @@ function setBusy(value) {
 }
 
 function statusLine(state) {
-  const role = state.session?.role;
-  const peers = state.peers || 0;
+  const line = LarryState.describeStatus({
+    surface: 'popup',
+    role: state.session?.role || null,
+    status: state.status,
+    peers: state.peers || 0,
+    message: state.message,
+    conflict: Boolean(state.conflict),
+    hostSite: state.hostSite || null,
+  });
+  return {text: line.text, tone: line.tone};
+}
 
-  if (state.conflict) return {text: 'Role conflict', tone: 'error'};
-  if (state.status === 'error') return {text: state.message || 'Connection error', tone: 'error'};
-  if (state.status === 'connecting') return {text: 'Connecting to the relay network…', tone: 'wait'};
+function renderCopy() {
+  const room = formatCode(current?.session?.room);
+  const copied = Boolean(room && copyState.room === room && Date.now() < copyState.until);
+  el.copyBtn.textContent = copied ? 'Copied ✓' : 'Copy invite';
+}
 
-  if (role === 'host') {
-    if (peers > 0) {
-      return {
-        text: peers === 1 ? 'Listener connected' : `${peers} listeners connected`,
-        tone: 'live',
-      };
-    }
-    return {text: 'Waiting for someone to join…', tone: 'wait'};
-  }
-
-  if (peers > 0) return {text: 'Connected to the host', tone: 'live'};
-  return {text: 'Waiting for the host…', tone: 'wait'};
+function resetCopy() {
+  clearTimeout(copyState.timer);
+  copyState.timer = 0;
+  copyState.room = null;
+  copyState.until = 0;
+  renderCopy();
 }
 
 function renderIdleView() {
@@ -93,6 +99,7 @@ function render(state) {
   if (!session) {
     el.idle.hidden = false;
     el.active.hidden = true;
+    resetCopy();
     renderIdleView();
     return;
   }
@@ -106,7 +113,7 @@ function render(state) {
   el.statusText.textContent = line.text;
 
   el.roomCode.textContent = formatCode(session.room);
-  el.copyBtn.textContent = 'Copy invite';
+  renderCopy();
 
   if (state.conflict) {
     el.roleNote.textContent =
@@ -190,10 +197,14 @@ el.copyBtn.addEventListener('click', async () => {
   if (!room) return;
   try {
     await navigator.clipboard.writeText(room);
-    el.copyBtn.textContent = 'Copied ✓';
-    setTimeout(() => {
-      el.copyBtn.textContent = 'Copy invite';
+    copyState.room = room;
+    copyState.until = Date.now() + 1600;
+    clearTimeout(copyState.timer);
+    copyState.timer = setTimeout(() => {
+      copyState.timer = 0;
+      renderCopy();
     }, 1600);
+    renderCopy();
   } catch {
     showError(`Copy failed. Share this code manually: ${room}`);
   }
@@ -207,6 +218,7 @@ el.leaveBtn.addEventListener('click', async () => {
   } finally {
     setBusy(false);
     view = 'cards';
+    resetCopy();
     render({session: null});
     renderIdleView();
     showError('');
@@ -220,4 +232,7 @@ chrome.runtime.onMessage.addListener((msg) => {
 
 refresh();
 pollTimer = setInterval(refresh, 1000);
-window.addEventListener('unload', () => clearInterval(pollTimer));
+window.addEventListener('unload', () => {
+  clearInterval(pollTimer);
+  clearTimeout(copyState.timer);
+});

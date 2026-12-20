@@ -5,9 +5,10 @@
 // engine itself lives in engine.js so Firefox can run it in its background page.
 
 const engine = globalThis.LAEngine;
+let generation = 0;
 
 function post(msg) {
-  chrome.runtime.sendMessage({target: 'bg', ...msg}).catch(() => {});
+  chrome.runtime.sendMessage({target: 'bg', generation, ...msg}).catch(() => {});
 }
 
 engine.on('status', (state) => post({type: 'offscreen-status', ...state}));
@@ -19,6 +20,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || msg.target !== 'offscreen') return false;
 
   if (msg.type === 'join') {
+    generation = Number(msg.generation) || 0;
     engine
       .join(msg)
       .then(() => sendResponse({ok: true}))
@@ -29,7 +31,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === 'leave') {
     engine
       .leave()
-      .then(() => sendResponse({ok: true}))
+      .then(() => {
+        generation = 0;
+        sendResponse({ok: true});
+      })
       .catch(() => sendResponse({ok: true}));
     return true;
   }

@@ -14,8 +14,12 @@ const S = {
   remote: null, // {v, time, playedAt, paused, rate}
   away: false, // host left the watch page
   otherSite: null, // host is on Radio Garden or Spotify
+  hostSite: null, // 'yt' | 'rg' | 'sp' — what the host announced it is on
+  lastHostMessageAt: 0,
+  mode: 'none',
   video: null,
   applyingUntil: 0,
+  blockedUntil: 0,
   navigatingUntil: 0,
   nudging: false,
   lastHref: location.href,
@@ -26,12 +30,56 @@ const S = {
   ui: null,
 };
 
+const OWN_SITE = 'yt';
 const now = () => performance.now();
 
-function siteLabel(site) {
-  if (site === 'rg') return 'Radio Garden';
-  if (site === 'sp') return 'Spotify';
-  return 'another site';
+function listenerMode() {
+  return LarryState.deriveListenerMode({
+    role: S.role,
+    peers: S.peers,
+    conflict: S.conflict,
+    remote: S.remote,
+    away: S.away,
+    otherSite: Boolean(S.otherSite),
+    lastMessageAt: S.lastHostMessageAt,
+    now: now(),
+    staleAfter: LarryState.STALE_AFTER_MS,
+  });
+}
+
+function refreshMode() {
+  const mode = listenerMode();
+  if (mode !== S.mode) {
+    S.mode = mode;
+    renderUI();
+  }
+  return mode;
+}
+
+function isFollowing() {
+  return listenerMode() === LarryState.MODE.FOLLOWING;
+}
+
+// Record what the host is on, tell the background so the popup can show it,
+// and tell the listener which site the host is on when it differs.
+function noteHostSite(site) {
+  const normalized = LarryState.normalizeSite(site);
+  if (!normalized || S.hostSite === normalized) return;
+  const previous = S.hostSite;
+  S.hostSite = normalized;
+  if (S.role === 'listener') {
+    S.otherSite = normalized !== OWN_SITE ? normalized : null;
+  }
+  post({type: 'host-site', site: normalized}).catch(() => {});
+  if (
+    S.role === 'listener' &&
+    S.peers > 0 &&
+    normalized !== OWN_SITE &&
+    previous !== normalized
+  ) {
+    toast(`Host is on ${LarryState.siteLabel(normalized)}`);
+  }
+  renderUI();
 }
 
 const currentVideoId = () => {
@@ -81,12 +129,29 @@ function sendFullState() {
   if (S.role !== 'host' || S.conflict || !S.video || !isWatch()) return;
   send({
     t: 'state',
-    site: 'yt',
+    site: OWN_SITE,
     v: currentVideoId(),
     time: S.video.currentTime,
     paused: S.video.paused,
     rate: S.video.playbackRate,
   });
+}
+
+// Hosts publish a level, not an edge: "I have no video" must be repeatable so a
+// listener that joins later does not stay on "syncing" forever.
+function publishHostState() {
+  if (S.role !== 'host' || S.conflict) return;
+  if (!isWatch()) {
+    send({t: 'away', site: OWN_SITE});
+    return;
+  }
+  sendFullState();
+}
+
+function releaseRemote() {
+  if (S.remote) restoreRate();
+  S.remote = null;
+  S.nudging = false;
 }
 
 /* ---------------------------------------------------------------- session -- */
@@ -108,27 +173,46 @@ function applySession(state) {
   }
 
   if (S.peers === 0 && previousPeers > 0) {
-    S.remote = null;
+    releaseRemote();
     S.away = false;
     S.otherSite = null;
-    restoreRate();
+    S.lastHostMessageAt = 0;
+    S.blockedUntil = 0;
+  }
+
+  if (state?.hostSite) {
+    const incoming = LarryState.normalizeSite(state.hostSite);
+    if (incoming && S.hostSite !== incoming) {
+      S.hostSite = incoming;
+      if (S.role === 'listener') S.otherSite = incoming !== OWN_SITE ? incoming : null;
+    }
   }
 
   ensureUI();
   renderUI();
 
   if (previousRole !== S.role) {
-    S.remote = null;
+    releaseRemote();
     S.away = false;
     S.otherSite = null;
-    restoreRate();
+    S.hostSite = null;
+    S.lastHostMessageAt = 0;
+    S.blockedUntil = 0;
+    if (S.role === 'host') noteHostSite(OWN_SITE);
     if (S.role === 'listener') requestState();
   }
 
+  if (S.conflict) {
+    releaseRemote();
+    S.lastHostMessageAt = 0;
+  }
+
   if (S.peers > 0 && previousPeers === 0) {
-    if (S.role === 'host') sendFullState();
+    if (S.role === 'host') publishHostState();
     else requestState();
   }
+
+  refreshMode();
 
   if (S.role === 'listener' && S.remote?.v && isWatch() && S.remote.v !== currentVideoId()) {
     maybeNavigate(S.remote.v);
@@ -136,11 +220,18 @@ function applySession(state) {
 }
 
 function teardown() {
-  S.remote = null;
+  releaseRemote();
   S.away = false;
   S.otherSite = null;
+  S.hostSite = null;
+  S.lastHostMessageAt = 0;
+  S.blockedUntil = 0;
+  S.mode = 'none';
   S.conflict = false;
-  restoreRate();
+  clearTimeout(S.toastTimer);
+  clearTimeout(S.hostSendTimer);
+  S.toastTimer = 0;
+  S.hostSendTimer = 0;
   if (S.ui) {
     S.ui.root.remove();
     S.ui = null;
@@ -153,13 +244,19 @@ function onPeerMessage(data) {
   if (!data || typeof data !== 'object') return;
 
   if (data.t === 'request') {
-    if (S.role === 'host') sendFullState();
+    if (S.role === 'host') publishHostState();
     return;
   }
 
+  if (data.t === 'away' || data.t === 'state') {
+    if (data.site) noteHostSite(data.site);
+    if (S.role === 'listener') S.lastHostMessageAt = now();
+  }
+
   if (data.t === 'away') {
-    if (S.role === 'listener' && S.remote) {
-      S.away = true;
+    if (S.role === 'listener') {
+      releaseRemote();
+      S.away = !S.otherSite;
       renderUI();
     }
     return;
@@ -169,10 +266,9 @@ function onPeerMessage(data) {
 
   // A Radio Garden or Spotify host has nothing in common with a YouTube
   // listener. Remember the site so the pill can name it.
-  if (data.site && data.site !== 'yt') {
-    S.remote = null;
+  if (S.otherSite) {
+    releaseRemote();
     S.away = false;
-    S.otherSite = data.site;
     renderUI();
     return;
   }
@@ -215,17 +311,27 @@ function maybeNavigate(videoId) {
   location.assign(url.toString());
 }
 
-function safePlay() {
+function safePlay(force = false) {
   const video = S.video;
   if (!video) return;
+  if (!force && now() < S.blockedUntil) return;
   const result = video.play();
   if (result && typeof result.then === 'function') {
-    result.then(hideTapToSync, (error) => {
-      // Only a real autoplay block needs a click from the user. Interrupted
-      // play() calls (navigation, ads, seeks, rapid pause/play) reject with
-      // AbortError and are routine, not something to prompt about.
-      if (error?.name === 'NotAllowedError') showTapToSync();
-    });
+    result.then(
+      () => {
+        S.blockedUntil = 0;
+        hideTapToSync();
+      },
+      (error) => {
+        // Only a real autoplay block needs a click from the user. Interrupted
+        // play() calls (navigation, ads, seeks, rapid pause/play) reject with
+        // AbortError and are routine, not something to prompt about.
+        if (error?.name === 'NotAllowedError') {
+          S.blockedUntil = now() + 6000;
+          showTapToSync();
+        }
+      },
+    );
   }
 }
 
@@ -233,6 +339,7 @@ function applyRemote(hard = false) {
   const video = S.video;
   const remote = S.remote;
   if (!video || !remote) return;
+  if (!isFollowing()) return;
   if (remote.v && remote.v !== currentVideoId()) {
     maybeNavigate(remote.v);
     return;
@@ -309,6 +416,7 @@ function nudge(direction) {
 function onVideoPlay() {
   hideTapToSync();
   if (S.role !== 'listener' || !S.remote || S.away || isApplying()) return;
+  if (!isFollowing()) return;
   if (S.remote.paused) {
     markApplying(600);
     S.video.pause();
@@ -318,6 +426,7 @@ function onVideoPlay() {
 
 function onVideoPause() {
   if (S.role !== 'listener' || !S.remote || S.away || isApplying()) return;
+  if (!isFollowing()) return;
   if (S.video?.ended) return;
   if (!S.remote.paused) {
     markApplying(600);
@@ -328,6 +437,7 @@ function onVideoPause() {
 
 function onVideoSeeked() {
   if (S.role !== 'listener' || !S.remote || S.away || isApplying()) return;
+  if (!isFollowing()) return;
   const target = remoteTarget();
   if (!Number.isFinite(target)) return;
   if (Math.abs(S.video.currentTime - target) > 0.6) {
@@ -343,6 +453,7 @@ function onVideoSeeked() {
 
 function onRateChange() {
   if (S.role !== 'listener' || !S.remote || S.away || isApplying()) return;
+  if (!isFollowing()) return;
   if (Math.abs(S.video.playbackRate - S.remote.rate) > 0.02) {
     markApplying(400);
     S.video.playbackRate = S.remote.rate;
@@ -427,7 +538,7 @@ function onNavigate() {
         if (S.video && isWatch()) {
           send({
             t: 'state',
-            site: 'yt',
+            site: OWN_SITE,
             v: currentVideoId(),
             time: S.video.currentTime,
             paused: S.video.paused,
@@ -436,12 +547,13 @@ function onNavigate() {
         }
       }, 700);
     } else {
-      send({t: 'away'});
+      send({t: 'away', site: OWN_SITE});
     }
   } else if (S.role === 'listener') {
     if (S.remote?.v && isWatch() && S.remote.v !== currentVideoId()) {
       maybeNavigate(S.remote.v);
     } else if (isWatch()) {
+      if (S.remote?.v === currentVideoId()) S.navigatingUntil = 0;
       requestState();
     }
   }
@@ -450,7 +562,9 @@ function onNavigate() {
 }
 
 function tick() {
-  if (S.role !== 'listener' || !S.remote || S.away || S.conflict) return;
+  const mode = refreshMode();
+  if (mode !== LarryState.MODE.FOLLOWING) return;
+
   const video = S.video;
   if (!video || !isWatch()) return;
 
@@ -458,6 +572,7 @@ function tick() {
     maybeNavigate(S.remote.v);
     return;
   }
+  S.navigatingUntil = 0;
 
   const target = remoteTarget();
   if (!Number.isFinite(target)) return;
@@ -533,8 +648,9 @@ function ensureUI() {
 
   ui.syncBtn.addEventListener('click', () => {
     ui.syncBtn.hidden = true;
+    S.blockedUntil = 0;
     markApplying(1200);
-    safePlay();
+    safePlay(true);
   });
 
   // Autoplay needs a real gesture; any click on the page counts. Start the
@@ -546,10 +662,12 @@ function ensureUI() {
       // same on pointerdown would make that click immediately undo it.
       if (event.target?.closest?.('.la-root, #movie_player, .html5-video-player')) return;
       if (S.role !== 'listener' || !S.remote || S.remote.paused || S.away) return;
+      if (!isFollowing()) return;
       if (!S.video?.paused || isApplying()) return;
+      S.blockedUntil = 0;
       markApplying(2500);
       hideTapToSync();
-      safePlay();
+      safePlay(true);
     },
     true,
   );
@@ -567,66 +685,42 @@ function updatePill() {
   const ui = S.ui;
   if (!ui) return;
 
-  let text = '';
-  let tone = 'idle';
-
-  if (S.conflict) {
-    text =
-      S.role === 'host'
-        ? 'Both of you are hosts — one should rejoin as a listener'
-        : 'Both of you are listeners — one should rejoin as a host';
-    tone = 'error';
-  } else if (S.role === 'host') {
-    if (S.status === 'connecting') {
-      text = 'Hosting · connecting…';
-      tone = 'wait';
-    } else if (S.peers > 0) {
-      text = `Hosting · ${S.peers === 1 ? '1 listener' : `${S.peers} listeners`}`;
-      tone = 'live';
-    } else {
-      text = 'Hosting · waiting for listener';
-      tone = 'wait';
-    }
-  } else if (S.role === 'listener') {
-    if (S.status === 'connecting') {
-      text = 'Listening · connecting…';
-      tone = 'wait';
-    } else if (S.otherSite) {
-      text = `Host is on ${siteLabel(S.otherSite)}`;
-      tone = 'wait';
-    } else if (S.away) {
-      text = 'Host left the video';
-      tone = 'wait';
-    } else if (S.peers > 0 && S.remote) {
-      text = S.remote.paused ? 'Listening · host paused' : 'Listening · in sync';
-      tone = 'live';
-    } else if (S.peers > 0) {
-      text = 'Listening · syncing…';
-      tone = 'wait';
-    } else {
-      text = 'Listening · waiting for host';
-      tone = 'wait';
-    }
-  } else {
+  if (!S.role) {
     ui.root.remove();
     S.ui = null;
+    S.mode = 'none';
     return;
   }
 
-  if (S.status === 'error' && S.message) {
-    text = S.message;
-    tone = 'error';
-  }
+  const mode = listenerMode();
+  S.mode = mode;
+  const line = LarryState.describeStatus({
+    surface: 'yt',
+    site: OWN_SITE,
+    role: S.role,
+    status: S.status,
+    peers: S.peers,
+    mode,
+    remotePaused: Boolean(S.remote?.paused),
+    message: S.message,
+    conflict: S.conflict,
+    hostHasContent: isWatch(),
+    hostSite: S.otherSite || S.hostSite,
+  });
+  ui.label.textContent = line.text;
+  ui.pill.dataset.tone = line.tone;
 
-  // The tap-to-resume affordance only makes sense while the host is playing
-  // but this tab's video is still stuck paused. Hide it in every other case,
-  // including right after playback recovers.
-  const offerTap =
-    S.role === 'listener' && Boolean(S.remote) && !S.remote.paused && Boolean(S.video?.paused);
-  if (!offerTap) hideTapToSync();
-
-  ui.label.textContent = text;
-  ui.pill.dataset.tone = tone;
+  const offerTap = LarryState.shouldOfferTap({
+    role: S.role,
+    mode,
+    remote: S.remote,
+    localNeedsPlay: Boolean(S.video?.paused) && !S.video?.ended,
+    blocked: now() < S.blockedUntil,
+    attemptInFlight: isApplying(),
+    now: now(),
+  });
+  if (offerTap) showTapToSync();
+  else hideTapToSync();
 }
 
 function toast(message) {
@@ -643,6 +737,7 @@ function toast(message) {
 function showTapToSync() {
   if (!S.ui) return;
   if (S.role !== 'listener' || !S.remote || S.remote.paused) return;
+  if (!isFollowing()) return;
   if (!S.video?.paused) return;
   S.ui.syncBtn.hidden = false;
 }
@@ -661,7 +756,7 @@ chrome.runtime.onMessage.addListener((msg) => {
   } else if (msg.type === 'peer') {
     onPeerMessage(msg.data);
   } else if (msg.type === 'peer-joined') {
-    if (S.role === 'host') sendFullState();
+    if (S.role === 'host') publishHostState();
     else if (S.role === 'listener') {
       S.requestAt = 0;
       requestState();
@@ -679,7 +774,7 @@ setInterval(() => {
 setInterval(tick, 500);
 
 setInterval(() => {
-  if (S.role === 'host' && !S.conflict && S.peers > 0) sendFullState();
+  if (S.role === 'host' && !S.conflict && S.peers > 0) publishHostState();
 }, 2000);
 
 // Keeps a Firefox background event page awake while this tab is in a room.

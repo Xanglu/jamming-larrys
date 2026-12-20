@@ -28,6 +28,7 @@ ALWAYS = [
     "manifest.json",
     "background.js",
     "compat.js",
+    "state.js",
     "engine.js",
     "content.js",
     "content-radio.js",

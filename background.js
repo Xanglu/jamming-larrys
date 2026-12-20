@@ -14,12 +14,18 @@ const PAGE_URLS = [
   'https://open.spotify.com/*',
 ];
 const WATCHDOG_ALARM = 'listen-along-watchdog';
+const JOIN_GRACE_MS = 20_000;
 const engine = globalThis.LAEngine || null;
 const store = chrome.storage.session || chrome.storage.local;
 
 const EMPTY_STATE = {
   session: null, // {role: 'host' | 'listener', room: 'abc123'}
-  status: 'idle', // idle | connecting | waiting | connected | error
+  status: 'idle', // idle | connecting | waiting | connected | reviving | error
+  generation: 0,
+  joined: false,
+  transport: 'idle', // idle | joining | joined
+  joinStartedAt: 0,
+  hostSite: null, // 'yt' | 'rg' | 'sp' — what the host is on, for the popup
   peers: 0,
   peerRoles: [],
   conflict: false,
@@ -27,22 +33,70 @@ const EMPTY_STATE = {
 };
 
 let creatingOffscreen = null;
-let stopping = false;
-let reviving = null;
 let keepAliveTimer = 0;
 
 /* ------------------------------------------------------------------ state -- */
 
-async function getState() {
+async function readState() {
   const stored = await store.get('state');
   return {...EMPTY_STATE, ...(stored.state || {})};
 }
 
-async function setState(patch) {
-  const next = {...(await getState()), ...patch};
-  await store.set({state: next});
-  notifyPopups(next);
-  return next;
+let stateQueue = Promise.resolve();
+let lifecycleQueue = Promise.resolve();
+
+function getState() {
+  return stateQueue.then(readState, readState);
+}
+
+// All writes are serialized so concurrent status messages cannot lose patches.
+function enqueueState(task) {
+  const run = stateQueue.then(task, task);
+  stateQueue = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
+function setState(patch) {
+  return enqueueState(async () => {
+    const next = {...(await readState()), ...patch};
+    await store.set({state: next});
+    notifyPopups(next);
+    return next;
+  });
+}
+
+function replaceState(next) {
+  return enqueueState(async () => {
+    const state = {...EMPTY_STATE, ...next};
+    await store.set({state});
+    notifyPopups(state);
+    return state;
+  });
+}
+
+// Start, stop and revive are lifecycle transitions. Running them one at a time
+// makes a late start/stop unable to resurrect or tear down a newer session.
+function runLifecycle(task) {
+  const run = lifecycleQueue.then(task, task);
+  lifecycleQueue = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
+function nextGeneration(state) {
+  return Number(state.generation || 0) + 1;
+}
+
+function normalizeSite(site) {
+  if (site === 'rg' || site === 'radio-garden') return 'rg';
+  if (site === 'yt' || site === 'youtube') return 'yt';
+  if (site === 'sp' || site === 'spotify') return 'sp';
+  return null;
 }
 
 function notifyPopups(state) {
@@ -101,7 +155,8 @@ async function closeOffscreen() {
 async function sendToOffscreen(message, attempts = 30) {
   for (let i = 0; i < attempts; i += 1) {
     try {
-      await chrome.runtime.sendMessage({target: 'offscreen', ...message});
+      const response = await chrome.runtime.sendMessage({target: 'offscreen', ...message});
+      if (response && response.ok === false) return false;
       return true;
     } catch {
       // The offscreen document may still be loading.
@@ -114,25 +169,46 @@ async function sendToOffscreen(message, attempts = 30) {
 
 /* ----------------------------------------------------------------- engine -- */
 
-let statusQueue = Promise.resolve();
-
 function applyEngineStatus(payload) {
-  // The engine emits several status changes in quick succession (connecting ->
-  // waiting). Serialize the reads and writes so a slow write cannot land after
-  // a newer one and leave the popup showing a stale status.
-  const run = () =>
-    setState({
+  return enqueueState(async () => {
+    const current = await readState();
+    if (!current.session) return current;
+    if (
+      payload.generation != null &&
+      Number(payload.generation) !== Number(current.generation)
+    ) {
+      return current;
+    }
+    const joined =
+      payload.joined != null
+        ? Boolean(payload.joined)
+        : ['waiting', 'connected'].includes(payload.status);
+    const next = {
+      ...current,
       status: payload.status,
       peers: payload.peers || 0,
       peerRoles: payload.peerRoles || [],
       conflict: Boolean(payload.conflict),
       message: payload.message || '',
-    }).then((state) => {
-      notifyTabs({type: 'session', state});
-      return state;
-    });
-  statusQueue = statusQueue.then(run, run);
-  return statusQueue;
+      joined,
+      transport: joined
+        ? 'joined'
+        : payload.status === 'connecting'
+          ? 'joining'
+          : 'idle',
+    };
+    await store.set({state: next});
+    notifyPopups(next);
+    notifyTabs({type: 'session', state: next});
+    return next;
+  });
+}
+
+async function generationMatches(msg) {
+  const state = await getState();
+  if (!state.session) return false;
+  if (msg.generation == null) return true;
+  return Number(msg.generation) === Number(state.generation);
 }
 
 // Firefox runs the engine in this same page, so wire its events directly.
@@ -167,103 +243,154 @@ function normalizeRoom(value) {
     .slice(0, 12);
 }
 
-async function startSession({role, room}) {
-  stopping = false;
-  const cleanRoom = normalizeRoom(room);
-  if (role !== 'host' && role !== 'listener') throw new Error('Invalid role');
-  if (cleanRoom.length < 4) throw new Error('Invalid room code');
+function startSession({role, room}) {
+  return runLifecycle(async () => {
+    const cleanRoom = normalizeRoom(room);
+    if (role !== 'host' && role !== 'listener') throw new Error('Invalid role');
+    if (cleanRoom.length < 4) throw new Error('Invalid room code');
 
-  await store.set({
-    state: {
-      ...EMPTY_STATE,
+    const current = await getState();
+    const generation = nextGeneration(current);
+
+    await replaceState({
+      generation,
       session: {role, room: cleanRoom},
       status: 'connecting',
-    },
-  });
+      transport: 'joining',
+      joinStartedAt: Date.now(),
+    });
 
-  await chrome.alarms.create(WATCHDOG_ALARM, {
-    // Firefox clamps periods below one minute; Chrome accepts 30 seconds.
-    periodInMinutes: engine ? 1 : 0.5,
-  });
-  updateKeepAlive();
+    await chrome.alarms.create(WATCHDOG_ALARM, {
+      // Firefox clamps periods below one minute; Chrome accepts 30 seconds.
+      periodInMinutes: engine ? 1 : 0.5,
+    });
+    updateKeepAlive();
 
-  if (engine) {
-    const snapshot = await engine.join({role, room: cleanRoom});
-    await applyEngineStatus(snapshot);
-  } else {
-    await ensureOffscreen();
-    const ok = await sendToOffscreen({type: 'join', role, room: cleanRoom});
-    if (!ok) {
-      await setState({
-        status: 'error',
-        message: 'Could not start the sync engine. Try reloading the extension.',
-      });
+    if (engine) {
+      try {
+        const snapshot = await engine.join({role, room: cleanRoom, generation});
+        await applyEngineStatus({...snapshot, generation});
+      } catch (error) {
+        await setState({
+          status: 'error',
+          joined: false,
+          transport: 'idle',
+          message: `Could not start the sync engine: ${error?.message || error}`,
+        });
+      }
+    } else {
+      try {
+        await ensureOffscreen();
+        const ok = await sendToOffscreen({type: 'join', role, room: cleanRoom, generation});
+        if (!ok) {
+          await setState({
+            status: 'error',
+            joined: false,
+            transport: 'idle',
+            message: 'Could not start the sync engine. Try reloading the extension.',
+          });
+        }
+      } catch {
+        await setState({
+          status: 'error',
+          joined: false,
+          transport: 'idle',
+          message: 'Could not start the sync engine. Try reloading the extension.',
+        });
+      }
     }
-  }
 
-  const state = await getState();
-  notifyTabs({type: 'session', state});
-  notifyPopups(state);
-  return state;
+    const state = await getState();
+    notifyTabs({type: 'session', state});
+    notifyPopups(state);
+    return state;
+  });
 }
 
-async function stopSession(reason = '') {
-  stopping = true;
-  // Clear the stored session first so a racing alarm cannot revive it.
-  await store.set({state: EMPTY_STATE});
-  await chrome.alarms.clear(WATCHDOG_ALARM);
-  stopKeepAlive();
+function stopSession(reason = '') {
+  return runLifecycle(async () => {
+    const current = await getState();
+    const generation = nextGeneration(current);
+    // Clear the stored session first so a racing alarm cannot revive it.
+    const empty = await replaceState({...EMPTY_STATE, generation});
+    await chrome.alarms.clear(WATCHDOG_ALARM);
+    stopKeepAlive();
 
-  if (reviving) {
-    try {
-      await reviving;
-    } catch {
-      /* a failed revive does not block leaving */
+    if (engine) {
+      await engine.leave();
+    } else {
+      await sendToOffscreen({type: 'leave'}, 3);
+      await closeOffscreen();
     }
-  }
 
-  if (engine) {
-    await engine.leave();
-  } else {
-    await sendToOffscreen({type: 'leave'}, 3);
-    await closeOffscreen();
-  }
-
-  notifyTabs({type: 'session', state: EMPTY_STATE, message: reason});
-  notifyPopups(EMPTY_STATE);
-  stopping = false;
-  return EMPTY_STATE;
+    notifyTabs({type: 'session', state: empty, message: reason});
+    notifyPopups(empty);
+    return empty;
+  });
 }
 
 // If the WebRTC host was torn down (browser restart, crash, Chrome reclaiming
 // the offscreen document, or Firefox suspending its event page) recreate it and
 // rejoin the room.
-async function doRevive() {
-  const state = await getState();
-  if (!state.session) return state;
-
-  if (engine) {
-    if (engine.isActive()) return state;
-    const snapshot = await engine.join(state.session);
-    await applyEngineStatus(snapshot);
-    updateKeepAlive();
-    return getState();
-  }
-
-  if (await hasOffscreen()) return state;
-  await ensureOffscreen();
-  await sendToOffscreen({type: 'join', ...state.session}, 30);
-  return getState();
-}
-
 function reviveSession() {
-  if (stopping) return getState();
-  if (!reviving) {
-    reviving = doRevive().finally(() => {
-      reviving = null;
+  return runLifecycle(async () => {
+    const state = await getState();
+    if (!state.session) return state;
+    if (
+      state.transport === 'joining' &&
+      Date.now() - (state.joinStartedAt || 0) < JOIN_GRACE_MS
+    ) {
+      return state;
+    }
+
+    if (engine) {
+      if (engine.isActive()) return state;
+      const reviving = await setState({
+        status: 'reviving',
+        transport: 'joining',
+        joinStartedAt: Date.now(),
+      });
+      notifyTabs({type: 'session', state: reviving});
+      const snapshot = await engine.join({
+        ...state.session,
+        generation: state.generation,
+      });
+      await applyEngineStatus({...snapshot, generation: state.generation});
+      updateKeepAlive();
+      return getState();
+    }
+
+    if (await hasOffscreen()) return state;
+    const reviving = await setState({
+      status: 'reviving',
+      transport: 'joining',
+      joinStartedAt: Date.now(),
     });
-  }
-  return reviving;
+    notifyTabs({type: 'session', state: reviving});
+    try {
+      await ensureOffscreen();
+      const ok = await sendToOffscreen(
+        {type: 'join', ...state.session, generation: state.generation},
+        30,
+      );
+      if (!ok) {
+        return setState({
+          status: 'error',
+          joined: false,
+          transport: 'idle',
+          message: 'Could not restart the sync engine. Leave and rejoin the room.',
+        });
+      }
+    } catch {
+      return setState({
+        status: 'error',
+        joined: false,
+        transport: 'idle',
+        message: 'Could not restart the sync engine. Leave and rejoin the room.',
+      });
+    }
+    return getState();
+  });
 }
 
 /* -------------------------------------------------------------- keepalive -- */
@@ -332,15 +459,23 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     }
 
     if (msg.type === 'peer-message') {
-      notifyTabs({type: 'peer', data: msg.data});
-      sendResponse({ok: true});
-      return false;
+      generationMatches(msg)
+        .then((current) => {
+          if (current) notifyTabs({type: 'peer', data: msg.data});
+          sendResponse({ok: true});
+        })
+        .catch(() => sendResponse({ok: false}));
+      return true;
     }
 
     if (msg.type === 'peer-joined' || msg.type === 'peer-left') {
-      notifyTabs({type: msg.type});
-      sendResponse({ok: true});
-      return false;
+      generationMatches(msg)
+        .then((current) => {
+          if (current) notifyTabs({type: msg.type});
+          sendResponse({ok: true});
+        })
+        .catch(() => sendResponse({ok: false}));
+      return true;
     }
 
     if (msg.type === 'offscreen-ping') {
@@ -355,6 +490,22 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           notifyTabs({type: 'session', state});
           sendResponse({ok: true, state});
         })
+        .catch(() => sendResponse({ok: false}));
+      return true;
+    }
+
+    if (msg.type === 'host-site') {
+      const site = normalizeSite(msg.site);
+      if (!site) {
+        sendResponse({ok: false});
+        return false;
+      }
+      getState()
+        .then((current) => {
+          if (!current.session || current.hostSite === site) return current;
+          return setState({hostSite: site});
+        })
+        .then((state) => sendResponse({ok: true, state}))
         .catch(() => sendResponse({ok: false}));
       return true;
     }

@@ -14,15 +14,20 @@ const STATION_SWITCH_MS = 8000;
 const S = {
   role: null, // 'host' | 'listener'
   room: null,
-  status: 'idle', // idle | connecting | waiting | connected | error
+  status: 'idle', // idle | connecting | waiting | connected | reviving | error
   peers: 0,
   conflict: false,
   message: '',
-  remote: null, // {s, title, paused, at}
+  remote: null, // {s, title, paused}
   station: null, // {path, id, title} reported by the bridge
   media: null, // {paused, volume, src, readyState}
   away: false, // host left the radio
   otherSite: null, // host is on YouTube or Spotify
+  hostSite: null, // 'yt' | 'rg' | 'sp' — what the host announced it is on
+  lastHostMessageAt: 0,
+  mode: 'none',
+  sessionToken: 0,
+  timerIds: new Set(),
   applyingUntil: 0,
   blockedUntil: 0,
   navigatingUntil: 0,
@@ -35,18 +40,88 @@ const S = {
   ui: null,
 };
 
+const OWN_SITE = SITE;
 const now = () => Date.now();
-
-function siteLabel(site) {
-  if (site === 'yt') return 'YouTube';
-  if (site === 'sp') return 'Spotify';
-  return 'another site';
-}
 
 const isApplying = () => Date.now() < S.applyingUntil;
 const markApplying = (ms = 1500) => {
   S.applyingUntil = Date.now() + ms;
 };
+
+function listenerMode() {
+  return LarryState.deriveListenerMode({
+    role: S.role,
+    peers: S.peers,
+    conflict: S.conflict,
+    remote: S.remote,
+    away: S.away,
+    otherSite: Boolean(S.otherSite),
+    lastMessageAt: S.lastHostMessageAt,
+    now: now(),
+    staleAfter: LarryState.STALE_AFTER_MS,
+  });
+}
+
+function refreshMode() {
+  const mode = listenerMode();
+  if (mode !== S.mode) {
+    S.mode = mode;
+    updatePill();
+  }
+  return mode;
+}
+
+function isFollowing() {
+  return listenerMode() === LarryState.MODE.FOLLOWING;
+}
+
+// Record what the host is on, tell the background so the popup can show it,
+// and tell the listener which site the host is on when it differs.
+function noteHostSite(site) {
+  const normalized = LarryState.normalizeSite(site);
+  if (!normalized || S.hostSite === normalized) return;
+  const previous = S.hostSite;
+  S.hostSite = normalized;
+  if (S.role === 'listener') {
+    S.otherSite = normalized !== OWN_SITE ? normalized : null;
+  }
+  post({type: 'host-site', site: normalized}).catch(() => {});
+  if (
+    S.role === 'listener' &&
+    S.peers > 0 &&
+    normalized !== OWN_SITE &&
+    previous !== normalized
+  ) {
+    toast(`Host is on ${LarryState.siteLabel(normalized)}`);
+  }
+  renderUI();
+}
+
+// Timers are cancelable as a group when the session or role changes, so a
+// delayed retry cannot fire into a newer session.
+function schedule(fn, ms) {
+  const token = S.sessionToken;
+  const id = setTimeout(() => {
+    S.timerIds.delete(id);
+    if (token === S.sessionToken) fn();
+  }, ms);
+  S.timerIds.add(id);
+  return id;
+}
+
+function clearTimers() {
+  for (const id of S.timerIds) clearTimeout(id);
+  S.timerIds.clear();
+}
+
+function resetTimers() {
+  S.sessionToken += 1;
+  clearTimers();
+  clearTimeout(S.hostSendTimer);
+  clearTimeout(S.toastTimer);
+  S.hostSendTimer = 0;
+  S.toastTimer = 0;
+}
 
 /* ------------------------------------------------------------------ station -- */
 
@@ -146,12 +221,12 @@ function sendFullState() {
   if (S.role !== 'host' || S.conflict) return;
   const path = currentStation();
   if (!path) {
-    send({t: 'away'});
+    send({t: 'away', site: OWN_SITE});
     return;
   }
   send({
     t: 'state',
-    site: SITE,
+    site: OWN_SITE,
     s: path,
     title: stationTitle(),
     paused: mediaPaused(),
@@ -187,6 +262,16 @@ function applySession(state) {
     S.remote = null;
     S.away = false;
     S.otherSite = null;
+    S.lastHostMessageAt = 0;
+    S.blockedUntil = 0;
+  }
+
+  if (state?.hostSite) {
+    const incoming = LarryState.normalizeSite(state.hostSite);
+    if (incoming && S.hostSite !== incoming) {
+      S.hostSite = incoming;
+      if (S.role === 'listener') S.otherSite = incoming !== OWN_SITE ? incoming : null;
+    }
   }
 
   ensureUI();
@@ -196,7 +281,17 @@ function applySession(state) {
     S.remote = null;
     S.away = false;
     S.otherSite = null;
+    S.hostSite = null;
+    S.lastHostMessageAt = 0;
+    S.blockedUntil = 0;
+    resetTimers();
+    if (S.role === 'host') noteHostSite(OWN_SITE);
     if (S.role === 'listener') requestState();
+  }
+
+  if (S.conflict) {
+    S.remote = null;
+    S.lastHostMessageAt = 0;
   }
 
   if (S.peers > 0 && previousPeers === 0) {
@@ -204,17 +299,24 @@ function applySession(state) {
     else requestState();
   }
 
+  refreshMode();
+
   if (S.role === 'listener' && S.remote?.s && S.remote.s !== currentStation()) {
     maybeNavigate(S.remote.s, S.remote.title);
   }
 }
 
 function teardown() {
+  resetTimers();
   S.remote = null;
   S.station = null;
   S.media = null;
   S.away = false;
   S.otherSite = null;
+  S.hostSite = null;
+  S.lastHostMessageAt = 0;
+  S.blockedUntil = 0;
+  S.mode = 'none';
   if (S.ui) {
     S.ui.root.remove();
     S.ui = null;
@@ -231,10 +333,15 @@ function onPeerMessage(data) {
     return;
   }
 
+  if (data.t === 'away' || data.t === 'state') {
+    if (data.site) noteHostSite(data.site);
+    if (S.role === 'listener') S.lastHostMessageAt = now();
+  }
+
   if (data.t === 'away') {
-    if (S.role === 'listener' && S.remote) {
-      S.away = true;
-      S.otherSite = null;
+    if (S.role === 'listener') {
+      S.remote = null;
+      S.away = !S.otherSite;
       renderUI();
     }
     return;
@@ -243,8 +350,7 @@ function onPeerMessage(data) {
   if (data.t !== 'state' || S.role !== 'listener' || S.conflict) return;
 
   // A YouTube or Spotify host has nothing in common with a radio listener.
-  if (data.site && data.site !== SITE) {
-    S.otherSite = data.site;
+  if (S.otherSite) {
     S.remote = null;
     S.away = false;
     renderUI();
@@ -339,7 +445,7 @@ function fillSearch(input, query) {
 function clickStationLink(path, link) {
   markApplying(4000);
   link.click();
-  setTimeout(() => {
+  schedule(() => {
     if (S.role !== 'listener' || !S.remote) return;
     if (S.remote.s !== path || currentStation() === path) return;
     location.assign(path);
@@ -358,7 +464,7 @@ function trySearchNavigation(path, title = '') {
   findSearchNav()?.click();
 
   const step = () => {
-    if (S.role !== 'listener' || !S.remote) return;
+    if (S.role !== 'listener' || !S.remote || !isFollowing()) return;
     if (Date.now() > deadline) {
       location.assign(path);
       return;
@@ -374,10 +480,10 @@ function trySearchNavigation(path, title = '') {
       }
     }
 
-    setTimeout(step, 250);
+    schedule(step, 250);
   };
 
-  setTimeout(step, 100);
+  schedule(step, 100);
   return true;
 }
 
@@ -445,8 +551,8 @@ function playBarButton(label) {
 // If a press does not produce audio (autoplay still blocked), stop retrying for
 // a while so the tap affordance can show steadily instead of flickering.
 function scheduleStartCheck() {
-  setTimeout(() => {
-    if (S.role !== 'listener' || !S.remote || S.remote.paused) return;
+  schedule(() => {
+    if (!isFollowing() || !S.remote || S.remote.paused) return;
     if (S.media && !S.media.paused && mediaMatchesStation()) return;
     S.blockedUntil = Date.now() + 8000;
     updatePill();
@@ -455,6 +561,7 @@ function scheduleStartCheck() {
 
 function pressPlay(force = false) {
   if (S.role !== 'listener' || !S.remote || S.remote.paused) return false;
+  if (!isFollowing()) return false;
   if (!force) {
     if (Date.now() < S.blockedUntil) return false;
     if (Date.now() - S.lastPressAt < 1200) return false;
@@ -489,6 +596,7 @@ function pressPlay(force = false) {
 }
 
 function pressPause() {
+  if (!isFollowing()) return;
   if (Date.now() - S.lastPressAt < 800) return;
   S.lastPressAt = Date.now();
   markApplying(1500);
@@ -503,6 +611,7 @@ function pressPause() {
 
 function applyRemote() {
   if (S.role !== 'listener' || !S.remote || S.conflict) return;
+  if (!isFollowing()) return;
 
   if (S.remote.s && S.remote.s !== currentStation()) {
     maybeNavigate(S.remote.s, S.remote.title);
@@ -527,7 +636,7 @@ function onMedia(next) {
     if (mediaMatchesStation()) S.stationChangedAt = 0;
   }
 
-  if (S.role === 'listener' && S.remote && !S.conflict && !S.away && !S.otherSite) {
+  if (S.role === 'listener' && S.remote && !S.conflict && !S.away && !S.otherSite && isFollowing()) {
     const switching =
       S.stationChangedAt > 0 && now() - S.stationChangedAt < STATION_SWITCH_MS;
     if (next.paused && !S.remote.paused && previous && !previous.paused && !isApplying()) {
@@ -557,9 +666,8 @@ function onMedia(next) {
 // site may wait for a real gesture). Once the new station is known, try once
 // without waiting out the whole applying window.
 function resumeIfNeeded(delay = 250) {
-  setTimeout(() => {
-    if (S.role !== 'listener' || !S.remote || S.remote.paused) return;
-    if (S.conflict || S.away || S.otherSite) return;
+  schedule(() => {
+    if (!isFollowing() || !S.remote || S.remote.paused) return;
     if (S.remote.s !== currentStation()) return;
     if (S.media && !S.media.paused && mediaMatchesStation()) return;
     S.lastPressAt = 0;
@@ -650,74 +758,49 @@ function updatePill() {
   const ui = S.ui;
   if (!ui) return;
 
-  let text = '';
-  let tone = 'idle';
-
-  if (S.conflict) {
-    text =
-      S.role === 'host'
-        ? 'Both of you are hosts — one should rejoin as a listener'
-        : 'Both of you are listeners — one should rejoin as a host';
-    tone = 'error';
-  } else if (S.role === 'host') {
-    if (S.status === 'connecting') {
-      text = 'Hosting · connecting…';
-      tone = 'wait';
-    } else if (!currentStation()) {
-      text = 'Hosting · open a station';
-      tone = 'wait';
-    } else if (S.peers > 0) {
-      text = `Hosting · ${S.peers === 1 ? '1 listener' : `${S.peers} listeners`}`;
-      tone = 'live';
-    } else {
-      text = 'Hosting · waiting for listener';
-      tone = 'wait';
-    }
-  } else if (S.role === 'listener') {
-    if (S.status === 'connecting') {
-      text = 'Listening · connecting…';
-      tone = 'wait';
-    } else if (S.otherSite) {
-      text = `Host is on ${siteLabel(S.otherSite)}`;
-      tone = 'wait';
-    } else if (S.away) {
-      text = 'Host left the radio';
-      tone = 'wait';
-    } else if (S.peers > 0 && S.remote) {
-      text = S.remote.paused ? 'Listening · host paused' : 'Listening · in sync';
-      tone = 'live';
-    } else if (S.peers > 0) {
-      text = 'Listening · syncing…';
-      tone = 'wait';
-    } else {
-      text = 'Listening · waiting for host';
-      tone = 'wait';
-    }
-  } else {
+  if (!S.role) {
     ui.root.remove();
     S.ui = null;
+    S.mode = 'none';
     return;
   }
 
-  if (S.status === 'error' && S.message) {
-    text = S.message;
-    tone = 'error';
-  }
+  const mode = listenerMode();
+  S.mode = mode;
+  const line = LarryState.describeStatus({
+    surface: 'rg',
+    site: OWN_SITE,
+    role: S.role,
+    status: S.status,
+    peers: S.peers,
+    mode,
+    remotePaused: Boolean(S.remote?.paused),
+    message: S.message,
+    conflict: S.conflict,
+    hostHasContent: Boolean(currentStation()),
+    hostSite: S.otherSite || S.hostSite,
+  });
+  ui.label.textContent = line.text;
+  ui.pill.dataset.tone = line.tone;
 
   // While a play attempt is in flight the button would just flicker, so wait a
   // moment after the last attempt; any autoplay block parks attempts for 6s and
   // keeps the button visible.
-  const offerTap =
-    S.role === 'listener' &&
-    Boolean(S.remote) &&
-    !S.remote.paused &&
-    (!S.media || S.media.paused || !mediaMatchesStation()) &&
-    Date.now() - S.lastPressAt > 700;
+  const offerTap = LarryState.shouldOfferTap({
+    role: S.role,
+    mode,
+    remote: S.remote,
+    localNeedsPlay:
+      Boolean(S.remote) &&
+      !S.remote.paused &&
+      (!S.media || S.media.paused || !mediaMatchesStation()),
+    blocked: Date.now() < S.blockedUntil,
+    lastAttemptAt: S.lastPressAt,
+    retryAfter: 700,
+    now: Date.now(),
+  });
   if (offerTap) showTapToSync();
   else hideTapToSync();
-
-  ui.label.textContent = text;
-  ui.pill.dataset.tone = tone;
 }
 
 function toast(message) {
@@ -732,7 +815,8 @@ function toast(message) {
 }
 
 function showTapToSync() {
-  if (S.ui) S.ui.syncBtn.hidden = false;
+  if (!S.ui || !isFollowing()) return;
+  S.ui.syncBtn.hidden = false;
 }
 
 function hideTapToSync() {
@@ -785,7 +869,8 @@ chrome.runtime.onMessage.addListener((msg) => {
 });
 
 function tick() {
-  if (S.role !== 'listener' || !S.remote || S.conflict || S.away || S.otherSite) return;
+  const mode = refreshMode();
+  if (mode !== LarryState.MODE.FOLLOWING) return;
 
   const path = currentStation();
   if (S.remote.s && S.remote.s !== path) {
@@ -820,6 +905,7 @@ document.addEventListener(
       return;
     }
     if (S.role !== 'listener' || !S.remote || S.remote.paused || S.conflict) return;
+    if (!isFollowing()) return;
     if (S.media && !S.media.paused && mediaMatchesStation()) return;
     S.blockedUntil = 0;
     S.lastPressAt = 0;

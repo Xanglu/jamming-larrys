@@ -19,6 +19,9 @@ const S = {
   remote: null, // {uri, title, artist, pos, dur, playing, ad, idle, at}
   away: false,
   otherSite: null,
+  hostSite: null, // 'yt' | 'rg' | 'sp' — what the host announced it is on
+  lastHostMessageAt: 0,
+  mode: 'none',
   applyingUntil: 0,
   blockedUntil: 0,
   navigatingUntil: 0,
@@ -36,17 +39,60 @@ const S = {
   ui: null,
 };
 
+const OWN_SITE = SITE;
 const now = () => Date.now();
 const isApplying = () => Date.now() < S.applyingUntil;
 const markApplying = (ms = 1500) => {
   S.applyingUntil = Date.now() + ms;
 };
 
-function siteLabel(site) {
-  if (site === 'yt') return 'YouTube';
-  if (site === 'rg') return 'Radio Garden';
-  if (site === 'sp') return 'Spotify';
-  return 'another site';
+function listenerMode() {
+  return LarryState.deriveListenerMode({
+    role: S.role,
+    peers: S.peers,
+    conflict: S.conflict,
+    remote: S.remote,
+    away: S.away,
+    otherSite: Boolean(S.otherSite),
+    lastMessageAt: S.lastHostMessageAt,
+    now: now(),
+    staleAfter: LarryState.STALE_AFTER_MS,
+  });
+}
+
+function refreshMode() {
+  const mode = listenerMode();
+  if (mode !== S.mode) {
+    S.mode = mode;
+    renderUI();
+  }
+  return mode;
+}
+
+function isFollowing() {
+  return listenerMode() === LarryState.MODE.FOLLOWING;
+}
+
+// Record what the host is on, tell the background so the popup can show it,
+// and tell the listener which site the host is on when it differs.
+function noteHostSite(site) {
+  const normalized = LarryState.normalizeSite(site);
+  if (!normalized || S.hostSite === normalized) return;
+  const previous = S.hostSite;
+  S.hostSite = normalized;
+  if (S.role === 'listener') {
+    S.otherSite = normalized !== OWN_SITE ? normalized : null;
+  }
+  post({type: 'host-site', site: normalized}).catch(() => {});
+  if (
+    S.role === 'listener' &&
+    S.peers > 0 &&
+    normalized !== OWN_SITE &&
+    previous !== normalized
+  ) {
+    toast(`Host is on ${LarryState.siteLabel(normalized)}`);
+  }
+  renderUI();
 }
 
 /* ------------------------------------------------------------- spotify DOM -- */
@@ -457,6 +503,16 @@ function applySession(state) {
     S.remote = null;
     S.away = false;
     S.otherSite = null;
+    S.lastHostMessageAt = 0;
+    S.blockedUntil = 0;
+  }
+
+  if (state?.hostSite) {
+    const incoming = LarryState.normalizeSite(state.hostSite);
+    if (incoming && S.hostSite !== incoming) {
+      S.hostSite = incoming;
+      if (S.role === 'listener') S.otherSite = incoming !== OWN_SITE ? incoming : null;
+    }
   }
 
   ensureUI();
@@ -466,20 +522,33 @@ function applySession(state) {
     S.remote = null;
     S.away = false;
     S.otherSite = null;
+    S.hostSite = null;
+    S.lastHostMessageAt = 0;
+    S.blockedUntil = 0;
     S.hostSig = '';
     S.hostUri = '';
     S.hostPos = 0;
     S.hostPosAt = 0;
     S.hostPlaying = false;
     S.navigatingUntil = 0;
+    if (S.role === 'host') noteHostSite(OWN_SITE);
     if (S.role === 'listener') requestState();
     if (S.role === 'host') queueHostState(200);
+  }
+
+  if (S.conflict) {
+    S.remote = null;
+    S.away = false;
+    S.otherSite = null;
+    S.lastHostMessageAt = 0;
   }
 
   if (S.peers > 0 && previousPeers === 0) {
     if (S.role === 'host') sendFullState();
     else requestState();
   }
+
+  refreshMode();
 
   if (
     S.role === 'listener' &&
@@ -495,11 +564,19 @@ function teardown() {
   S.remote = null;
   S.away = false;
   S.otherSite = null;
+  S.hostSite = null;
+  S.lastHostMessageAt = 0;
+  S.blockedUntil = 0;
+  S.mode = 'none';
   S.hostSig = '';
   S.hostUri = '';
   S.hostPos = 0;
   S.hostPosAt = 0;
   S.hostPlaying = false;
+  clearTimeout(S.hostSendTimer);
+  clearTimeout(S.toastTimer);
+  S.hostSendTimer = 0;
+  S.toastTimer = 0;
   if (S.ui) {
     S.ui.root.remove();
     S.ui = null;
@@ -516,9 +593,15 @@ function onPeerMessage(data) {
     return;
   }
 
+  if (data.t === 'away' || data.t === 'state') {
+    if (data.site) noteHostSite(data.site);
+    if (S.role === 'listener') S.lastHostMessageAt = now();
+  }
+
   if (data.t === 'away') {
-    if (S.role === 'listener' && S.remote) {
-      S.away = true;
+    if (S.role === 'listener') {
+      S.remote = null;
+      S.away = !S.otherSite;
       renderUI();
     }
     return;
@@ -528,10 +611,9 @@ function onPeerMessage(data) {
 
   // A YouTube or Radio Garden host has nothing in common with a Spotify
   // listener. Remember which site so the pill can explain the mismatch.
-  if (data.site && data.site !== SITE) {
+  if (S.otherSite) {
     S.remote = null;
     S.away = false;
-    S.otherSite = data.site;
     renderUI();
     return;
   }
@@ -780,6 +862,7 @@ function seekToRemote(uri) {
 
 function applyRemote() {
   if (S.role !== 'listener' || !S.remote || S.conflict || S.away || S.otherSite) return;
+  if (!isFollowing()) return;
 
   const remote = S.remote;
   if (remote.ad || remote.idle || !remote.uri) return;
@@ -839,7 +922,12 @@ function hostTick() {
 }
 
 function listenerTick() {
+  const mode = refreshMode();
   if (S.role !== 'listener' || !S.remote || S.conflict || S.away || S.otherSite) return;
+  if (mode !== LarryState.MODE.FOLLOWING) {
+    updatePill();
+    return;
+  }
 
   const remote = S.remote;
   if (remote.ad || remote.idle || !remote.uri) {
@@ -941,6 +1029,7 @@ function ensureUI() {
         return;
       }
       if (S.role !== 'listener' || !S.remote || S.conflict || S.away || S.otherSite) return;
+      if (!isFollowing()) return;
       if (!S.remote.playing || S.remote.ad || S.remote.idle) return;
       if (!loggedIn() || isPlaying() || isApplying()) return;
       S.blockedUntil = 0;
@@ -969,77 +1058,50 @@ function updatePill() {
   const ui = S.ui;
   if (!ui) return;
 
-  let text = '';
-  let tone = 'idle';
-  const remote = S.remote;
-
-  if (S.conflict) {
-    text =
-      S.role === 'host'
-        ? 'Both of you are hosts — one should rejoin as a listener'
-        : 'Both of you are listeners — one should rejoin as a host';
-    tone = 'error';
-  } else if (S.role === 'host') {
-    if (S.status === 'connecting') {
-      text = 'Hosting · connecting…';
-      tone = 'wait';
-    } else if (!loggedIn()) {
-      text = 'Hosting · log in to Spotify';
-      tone = 'wait';
-    } else if (!currentUri()) {
-      text = 'Hosting · open a track';
-      tone = 'wait';
-    } else if (isAd()) {
-      text = 'Hosting · ad break';
-      tone = 'wait';
-    } else if (S.peers > 0) {
-      text = `Hosting · ${S.peers === 1 ? '1 listener' : `${S.peers} listeners`}`;
-      tone = 'live';
-    } else {
-      text = 'Hosting · waiting for listener';
-      tone = 'wait';
-    }
-  } else if (S.role === 'listener') {
-    if (S.status === 'connecting') {
-      text = 'Listening · connecting…';
-      tone = 'wait';
-    } else if (S.otherSite) {
-      text = `Host is on ${siteLabel(S.otherSite)}`;
-      tone = 'wait';
-    } else if (S.away) {
-      text = 'Host left Spotify';
-      tone = 'wait';
-    } else if (remote && !loggedIn()) {
-      text = 'Listening · log in to Spotify';
-      tone = 'wait';
-    } else if (S.peers > 0 && remote?.ad) {
-      text = 'Listening · host is in an ad';
-      tone = 'wait';
-    } else if (S.peers > 0 && remote?.idle) {
-      text = 'Listening · host has nothing playing';
-      tone = 'wait';
-    } else if (S.peers > 0 && remote) {
-      text = remote.playing ? 'Listening · in sync' : 'Listening · host paused';
-      tone = 'live';
-    } else if (S.peers > 0) {
-      text = 'Listening · syncing…';
-      tone = 'wait';
-    } else {
-      text = 'Listening · waiting for host';
-      tone = 'wait';
-    }
-  } else {
+  if (!S.role) {
     ui.root.remove();
     S.ui = null;
+    S.mode = 'none';
     return;
   }
 
-  if (S.status === 'error' && S.message) {
-    text = S.message;
-    tone = 'error';
+  const remote = S.remote;
+  const mode = listenerMode();
+  S.mode = mode;
+
+  let hostNote = '';
+  if (S.role === 'host') {
+    if (!loggedIn()) hostNote = 'Hosting · log in to Spotify';
+    else if (!currentUri()) hostNote = 'Hosting · open a track';
+    else if (isAd()) hostNote = 'Hosting · ad break';
   }
 
-  const offerTap =
+  let listenerNote = '';
+  if (S.role === 'listener' && remote) {
+    if (!loggedIn()) listenerNote = 'Listening · log in to Spotify';
+    else if (remote.ad) listenerNote = 'Listening · host is in an ad';
+    else if (remote.idle) listenerNote = 'Listening · host has nothing playing';
+  }
+
+  const line = LarryState.describeStatus({
+    surface: 'sp',
+    site: SITE,
+    role: S.role,
+    status: S.status,
+    peers: S.peers,
+    mode,
+    remotePaused: Boolean(remote && !remote.playing),
+    message: S.message,
+    conflict: S.conflict,
+    hostHasContent: true,
+    hostSite: S.otherSite || S.hostSite,
+    hostNote,
+    listenerNote,
+  });
+  ui.label.textContent = line.text;
+  ui.pill.dataset.tone = line.tone;
+
+  const localNeedsPlay =
     S.role === 'listener' &&
     Boolean(remote) &&
     !remote.ad &&
@@ -1047,13 +1109,17 @@ function updatePill() {
     remote.playing &&
     loggedIn() &&
     !isPlaying() &&
-    Date.now() - S.lastPressAt > 900 &&
     (pageUri() === remote.uri || currentUri() === remote.uri);
+  const offerTap = LarryState.shouldOfferTap({
+    role: S.role,
+    mode,
+    remote: remote ? {paused: !remote.playing} : null,
+    localNeedsPlay,
+    attemptInFlight: Date.now() - S.lastPressAt <= 900,
+    now: Date.now(),
+  });
   if (offerTap) showTapToSync();
   else hideTapToSync();
-
-  ui.label.textContent = text;
-  ui.pill.dataset.tone = tone;
 }
 
 function toast(message) {
@@ -1122,7 +1188,7 @@ window.addEventListener('popstate', () => {
 });
 
 window.addEventListener('pagehide', () => {
-  if (S.role === 'host') send({t: 'away'});
+  if (S.role === 'host') send({t: 'away', site: SITE});
 });
 
 post({type: 'hello'})
