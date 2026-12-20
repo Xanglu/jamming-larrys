@@ -13,6 +13,7 @@ const S = {
   message: '',
   remote: null, // {v, time, playedAt, paused, rate}
   away: false, // host left the watch page
+  otherSite: null, // host is on Radio Garden or Spotify
   video: null,
   applyingUntil: 0,
   navigatingUntil: 0,
@@ -26,6 +27,13 @@ const S = {
 };
 
 const now = () => performance.now();
+
+function siteLabel(site) {
+  if (site === 'rg') return 'Radio Garden';
+  if (site === 'sp') return 'Spotify';
+  return 'another site';
+}
+
 const currentVideoId = () => {
   try {
     return new URL(location.href).searchParams.get('v');
@@ -102,6 +110,7 @@ function applySession(state) {
   if (S.peers === 0 && previousPeers > 0) {
     S.remote = null;
     S.away = false;
+    S.otherSite = null;
     restoreRate();
   }
 
@@ -111,6 +120,7 @@ function applySession(state) {
   if (previousRole !== S.role) {
     S.remote = null;
     S.away = false;
+    S.otherSite = null;
     restoreRate();
     if (S.role === 'listener') requestState();
   }
@@ -128,6 +138,7 @@ function applySession(state) {
 function teardown() {
   S.remote = null;
   S.away = false;
+  S.otherSite = null;
   S.conflict = false;
   restoreRate();
   if (S.ui) {
@@ -156,10 +167,12 @@ function onPeerMessage(data) {
 
   if (data.t !== 'state' || S.role !== 'listener' || S.conflict) return;
 
-  // A Radio Garden host has nothing in common with a YouTube listener.
+  // A Radio Garden or Spotify host has nothing in common with a YouTube
+  // listener. Remember the site so the pill can name it.
   if (data.site && data.site !== 'yt') {
     S.remote = null;
-    S.away = true;
+    S.away = false;
+    S.otherSite = data.site;
     renderUI();
     return;
   }
@@ -173,6 +186,7 @@ function onPeerMessage(data) {
   };
   S.remote = state;
   S.away = false;
+  S.otherSite = null;
 
   if (state.v && state.v !== currentVideoId()) {
     maybeNavigate(state.v);
@@ -577,6 +591,9 @@ function updatePill() {
     if (S.status === 'connecting') {
       text = 'Listening · connecting…';
       tone = 'wait';
+    } else if (S.otherSite) {
+      text = `Host is on ${siteLabel(S.otherSite)}`;
+      tone = 'wait';
     } else if (S.away) {
       text = 'Host left the video';
       tone = 'wait';
@@ -664,6 +681,12 @@ setInterval(tick, 500);
 setInterval(() => {
   if (S.role === 'host' && !S.conflict && S.peers > 0) sendFullState();
 }, 2000);
+
+// Keeps a Firefox background event page awake while this tab is in a room.
+setInterval(() => {
+  if (!S.role) return;
+  post({type: 'ping'}).catch(() => {});
+}, 15_000);
 
 // YouTube is a single-page app.
 for (const event of ['yt-navigate-finish', 'yt-page-data-updated']) {

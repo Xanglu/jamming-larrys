@@ -1,9 +1,10 @@
-# Jamming Larrys — YouTube & Radio Garden
+# Jamming Larrys — YouTube, Radio Garden & Spotify
 
-A Chrome extension that keeps two people on the same YouTube video — or tuned to
-the same live Radio Garden station — with one person in control. No accounts, no
-sign-in, no server of your own: the two browsers find each other through public
-relays and then talk directly over an encrypted WebRTC data channel.
+A Chrome and Firefox extension that keeps two people on the same YouTube video,
+tuned to the same live Radio Garden station, or on the same Spotify track — with
+one person in control. No accounts of our own, no server of your own: the two
+browsers find each other through public relays and then talk directly over an
+encrypted WebRTC data channel.
 
 ```
 Host browser  ──┐                        ┌── Listener browser
@@ -13,7 +14,7 @@ Host browser  ──┐                        ┌── Listener browser
                 └────────┬───────────────┘
                          │
                 direct WebRTC data channel
-                (play / pause / seek / rate / video id / station)
+       (play / pause / seek / rate / video id / station / track)
 ```
 
 Playback state never passes through a third party. The relay only exchanges the
@@ -21,36 +22,61 @@ WebRTC session descriptions needed to open the peer-to-peer channel.
 
 ## Install (unpacked)
 
+### Chrome (or Edge / Brave)
+
 1. Open `chrome://extensions`.
 2. Enable **Developer mode** (top right).
 3. Click **Load unpacked** and select this folder.
 4. Pin the extension if you want quick access.
 
-Chrome 116 or newer is required (offscreen documents + `chrome.runtime.getContexts`).
+Chrome 121 or newer is required (offscreen documents + `chrome.runtime.getContexts`).
+
+### Firefox
+
+1. Open `about:debugging#/runtime/this-firefox`.
+2. Click **Load Temporary Add-on…**.
+3. Select `manifest.json` in this folder.
+
+Firefox 128 or newer is required. Firefox loads unpacked extensions temporarily:
+the add-on stays installed until Firefox restarts. Load it again after a restart
+(or use a signed build for a permanent install). The extension needs no build
+step, so you can edit the files and click **Reload** in `about:debugging` (or the
+reload button in `chrome://extensions`) to pick up changes.
 
 ## Use
 
-1. The host opens a YouTube video or tunes a Radio Garden station, clicks the
-   extension icon, then **Host**. A six-character room code appears.
+1. The host opens a YouTube video, tunes a Radio Garden station, or starts a
+   track on Spotify's web player (`open.spotify.com`), clicks the extension
+   icon, then **Host**. A six-character room code appears.
 2. The listener clicks the extension icon, then **Listen**, and enters that code.
-3. When the pill says **in sync**, the host's play, pause, seek, speed, video and
-   station changes are mirrored automatically. The pill sits in the bottom-left
-   on YouTube and the top-left on Radio Garden.
+3. When the pill says **in sync**, the host's play, pause, seek, speed, video,
+   station and track changes are mirrored automatically. The pill sits in the
+   bottom-left on YouTube, the top-left on Radio Garden, and in the bottom-left
+   just above the now-playing bar on Spotify.
 
 The listener cannot fight the host's playback: pausing, seeking, changing the
-speed or picking another radio station is reverted (with a small toast), and
-playing a different video snaps back to the host's video.
+speed, picking another radio station, or playing a different video or track is
+reverted (with a small toast), and the listener snaps back to the host's
+playback.
 
 Notes:
 
 - Both people should use the same site: YouTube for video sync, Radio Garden for
-  radio. A listener on the other site sees **Host is listening on …** instead of
-  trying to sync. The listener's tab can be in the background.
-- Keep the extension's connection alive by leaving Chrome running; the popup
-  shows the live status.
+  radio, or Spotify for music. A listener on another site sees **Host is on …**
+  instead of trying to sync. The listener's tab can be in the background.
+- **Spotify:** both people must be signed in at `open.spotify.com`, and the host
+  must play music in the browser's web player tab — the desktop app, mobile app
+  and Spotify Connect devices are invisible to the extension. Spotify Free works,
+  but free-tier ads are served separately to each account and are not synced;
+  while an ad is detected the pill shows an ad break, syncing pauses, and the
+  listener snaps back to the host's position when music resumes.
+- Keep the browser running while in a room; the popup shows the live status. On
+  Firefox the background event page is kept alive while a room is active, and
+  the extension rejoins automatically if Firefox suspends it and later revives it.
 - If the listener's browser blocks autoplay, a **Tap to resume playback** button
-  (YouTube) or **Tap to start the radio** button (Radio Garden) appears on the
-  page. Clicking anywhere on the page also starts playback.
+  (YouTube), **Tap to start the radio** button (Radio Garden) or **Tap to start
+  Spotify** button (Spotify) appears on the page. Clicking anywhere on the page
+  also starts playback.
 - The room code is the only secret. Anyone with the code and the extension can
   join, so share it privately.
 
@@ -59,10 +85,13 @@ Notes:
 | Piece | Responsibility |
 | --- | --- |
 | `popup.html/js/css` | Create/join a room, show connection state, copy the invite. |
-| `background.js` | Service worker. Routes messages between the popup, content scripts and the offscreen document. Keeps a watchdog alarm alive. |
-| `offscreen.html/js` | Owns the WebRTC connection. MV3 service workers cannot use `RTCPeerConnection`, so the peer lives in an offscreen document (reasons: `WEB_RTC`, `AUDIO_PLAYBACK`). |
+| `background.js` | Message router. Runs as a Chrome MV3 service worker or a Firefox MV3 background event page. Routes messages between the popup, content scripts and the sync engine, keeps a watchdog alarm alive, and revives the room if the browser tears the engine down. |
+| `engine.js` | Shared WebRTC engine (Trystero/Nostr discovery + `RTCPeerConnection`). Used by Chrome's offscreen document and directly by Firefox's background page. |
+| `compat.js` | Small shim that points `chrome` at the promise-based `browser` namespace where needed, so the same scripts run in both browsers. |
+| `offscreen.html/js` | Chrome only. Owns the WebRTC connection through `engine.js`, because MV3 service workers cannot use `RTCPeerConnection` (reasons: `WEB_RTC`, `AUDIO_PLAYBACK`). |
 | `content.js/css` | Runs on `youtube.com`. Reads the host's `<video>` element, applies the listener's state, corrects drift, enforces host control, renders the status pill. |
-| `content-radio.js/css` | Runs on `radio.garden`. Mirrors the tuned station and play/pause, snaps the listener back to the host's station, renders the same status pill. |
+| `content-radio.js/css` | Runs on `radio.garden`. Mirrors the tuned station and play/pause, snaps the listener back to the host's station, renders the same status pill. Station changes go through the station list or Radio Garden's Search page to keep playback running. |
+| `content-spotify.js/css` | Runs on `open.spotify.com`. Reads the web player's now-playing bar and progress slider, clicks its play/pause controls, navigates to the host's track/episode in place and corrects drift. No Spotify API or OAuth. |
 | `rg-bridge.js` | Runs in the page's own world on `radio.garden` (`"world": "MAIN"`). Radio Garden plays through a detached `new Audio()`, invisible to content scripts, so this bridge captures that element and relays its state over `postMessage`. |
 | `vendor/trystero.bundle.js` | Bundled [Trystero](https://github.com/dmotz/trystero) (Nostr strategy) for serverless peer discovery. |
 
@@ -81,6 +110,13 @@ Sync details:
   from the channel metadata the site requests when it tunes, which also covers
   playback started from the globe without a URL change. A station change sends
   the listener to that page; a pause resumes at the live edge.
+- Spotify's state is the current track or episode URI, play/pause, position and
+  duration, read from the web player's DOM. The host sends state when the track
+  or play state changes, when a seek is detected, and every 2 seconds. The
+  listener navigates to the track page with a link click (keeping the page and
+  its autoplay permission alive), presses play/pause, and seeks when it drifts
+  more than 5 seconds from the host. Ads and idle states are not applied; sync
+  resumes when music comes back.
 
 ## Develop
 
@@ -93,18 +129,27 @@ npm run pack        # build dist/jamming-larrys-v<version>.zip for sharing
 ```
 
 The extension itself has no build step for day-to-day edits: reload it from
-`chrome://extensions` after changing a file.
+`chrome://extensions` (Chrome) or `about:debugging` (Firefox) after changing a
+file. `vendor/trystero.bundle.js` is already checked in, so `npm run build` is
+only needed when updating Trystero.
 
 ### Sharing it
 
 `npm run pack` writes a zip containing only the runtime files plus `INSTALL.txt`.
-The recipient unzips it, turns on **Developer mode** in `chrome://extensions`,
-and clicks **Load unpacked** on the unzipped `jamming-larrys` folder. The folder
-must stay where it is, because Chrome loads the extension from it on every start.
+The recipient unzips it, then:
+
+- **Chrome:** turns on **Developer mode** in `chrome://extensions` and clicks
+  **Load unpacked** on the unzipped `jamming-larrys` folder.
+- **Firefox:** opens `about:debugging#/runtime/this-firefox`, clicks **Load
+  Temporary Add-on…**, and selects `manifest.json` inside the unzipped folder.
+  This lasts until Firefox restarts unless the build is signed.
+
+The folder must stay where it is, because the browser loads the extension from
+it on every start.
 
 Unpacked installs get a different extension ID on every machine, but room codes
-still interoperate: peers agree on the fixed `APP_ID` in `offscreen.js`, not on
-the extension ID.
+still interoperate: peers agree on the fixed `APP_ID` in `engine.js`, not on the
+extension ID.
 
 ### Project files
 
@@ -117,16 +162,33 @@ unpacked ignores them.
   can be slow or blocked on restrictive networks.
 - Direct connections rely on STUN. Two users behind symmetric NATs or strict
   corporate firewalls may need a TURN server; add one under `rtcConfig.iceServers`
-  in `offscreen.js` if that comes up.
+  in `engine.js` if that comes up.
 - Only regular `youtube.com/watch` videos are synced (not Shorts, live streams
   or YouTube Music).
 - The listener follows the host's video. Browsing away from `/watch` is allowed;
   visiting another video snaps back.
 - Radio Garden stations are live streams: they cannot be seeked, and resuming
   after a pause joins the broadcast at the live edge.
-- On Radio Garden, station changes go through the page's own list when the
-  station is listed, which keeps playback running. Otherwise the listener's tab
-  reloads to the station and browsers may require one click before audio starts.
+- On Radio Garden, station changes go through the page's own station list or
+  its Search page, which keeps playback running. If neither finds the station,
+  the listener's tab reloads to it and browsers may require one click before
+  audio starts.
+- Spotify sync drives the `open.spotify.com` web player through its DOM (the
+  now-playing bar, play/pause button, progress slider and track links) rather
+  than the official Spotify Web API or OAuth. Spotify can change that markup at
+  any time and break sync. Both people must be signed in and using the web
+  player in a browser tab; the desktop app, mobile app, Spotify Connect devices
+  and local files cannot be controlled or observed.
+- Spotify Free ads are served per account, at different times, and are not
+  mirrored. While an ad is detected on the host, the listener stops applying
+  state; when music resumes, the listener snaps back to the host's track and
+  position. A listener's own ad break can temporarily interrupt sync too.
+- The listener's own queue, shuffle and repeat settings are not changed; only
+  the current track, play/pause and playback position are mirrored. Spotify
+  podcasts use the same track mechanics but are less tested than music tracks.
+- Spotify track changes navigate the listener to the track page, which resets
+  Spotify's own autoplay permission on some browsers; if audio does not start,
+  the **Tap to start Spotify** button (or a click anywhere on the page) appears.
 
 ## Troubleshooting
 
@@ -135,10 +197,20 @@ unpacked ignores them.
 - **“Role conflict”** — both people chose the same role. One should leave and
   rejoin with the other role.
 - **Connected but not syncing** — make sure both tabs are on the same site
-  (`youtube.com/watch`, or any `radio.garden` page with a station playing) and
-  that the host has pressed play at least once.
-- **Audio blocked on the listener** — click **Tap to resume playback** on the
-  page, or **Tap to start the radio** on Radio Garden.
+  (`youtube.com/watch`, a `radio.garden` page with a station playing, or
+  `open.spotify.com`), that the host has pressed play at least once, and for
+  Spotify that both people are signed in and the host is playing in the browser
+  tab rather than the desktop app.
+- **Spotify pill says “log in to Spotify”** — sign in at `open.spotify.com` in
+  that browser, then reload the tab.
+- **Spotify stops following track changes** — Spotify may have changed its web
+  player markup. Reload the page; if it still fails, the extension's selectors
+  need updating.
+- **Audio blocked on the listener** — click **Tap to resume playback** on
+  YouTube, **Tap to start the radio** on Radio Garden, or **Tap to start
+  Spotify**, or click anywhere on the page.
+- **Firefox room went quiet after sleeping** — reopen the extension popup to
+  wake the background page and trigger a rejoin.
 
 ## Credits
 

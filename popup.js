@@ -115,7 +115,7 @@ function render(state) {
         : 'You are both listeners in this room. Leave and rejoin as the host on one side.';
   } else if (session.role === 'host') {
     el.roleNote.textContent =
-      'Play, pause or seek on YouTube, or tune stations on Radio Garden — your listener follows. Keep this window open.';
+      'Play, pause or seek on YouTube, tune stations on Radio Garden, or play tracks on Spotify — your listener follows. Keep this window open.';
   } else {
     el.roleNote.textContent =
       'Playback is controlled by the host. Keep this window open so the connection stays alive.';

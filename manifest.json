@@ -1,14 +1,24 @@
 {
   "manifest_version": 3,
   "name": "Jamming Larrys",
-  "version": "1.3.2",
-  "description": "Keep YouTube or Radio Garden playback in sync with a friend. One person hosts, everyone follows. No accounts, no server.",
-  "minimum_chrome_version": "116",
+  "version": "1.4.0",
+  "description": "Keep YouTube, Radio Garden or Spotify playback in sync with a friend. One person hosts, everyone follows. No accounts, no server.",
+  "minimum_chrome_version": "121",
   "permissions": ["storage", "offscreen", "alarms", "tabs"],
-  "host_permissions": ["https://www.youtube.com/*", "https://radio.garden/*"],
+  "host_permissions": [
+    "https://www.youtube.com/*",
+    "https://radio.garden/*",
+    "https://open.spotify.com/*"
+  ],
   "background": {
     "service_worker": "background.js",
-    "type": "module"
+    "scripts": ["compat.js", "vendor/trystero.bundle.js", "engine.js", "background.js"]
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "jamming-larrys@local",
+      "strict_min_version": "128.0"
+    }
   },
   "action": {
     "default_title": "Jamming Larrys",
@@ -29,7 +39,7 @@
   "content_scripts": [
     {
       "matches": ["https://www.youtube.com/*"],
-      "js": ["content.js"],
+      "js": ["compat.js", "content.js"],
       "css": ["content.css"],
       "run_at": "document_idle"
     },
@@ -41,7 +51,13 @@
     },
     {
       "matches": ["https://radio.garden/*"],
-      "js": ["content-radio.js"],
+      "js": ["compat.js", "content-radio.js"],
+      "css": ["content.css"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["https://open.spotify.com/*"],
+      "js": ["compat.js", "content-spotify.js"],
       "css": ["content.css"],
       "run_at": "document_idle"
     }
@@ -49,7 +65,11 @@
   "web_accessible_resources": [
     {
       "resources": ["assets/mascot.webp"],
-      "matches": ["https://www.youtube.com/*", "https://radio.garden/*"]
+      "matches": [
+        "https://www.youtube.com/*",
+        "https://radio.garden/*",
+        "https://open.spotify.com/*"
+      ]
     }
   ]
 }

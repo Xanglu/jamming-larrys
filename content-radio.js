@@ -21,8 +21,8 @@ const S = {
   remote: null, // {s, title, paused, at}
   station: null, // {path, id, title} reported by the bridge
   media: null, // {paused, volume, src, readyState}
-  away: false, // host left the radio, or is on a different site
-  otherSite: false,
+  away: false, // host left the radio
+  otherSite: null, // host is on YouTube or Spotify
   applyingUntil: 0,
   blockedUntil: 0,
   navigatingUntil: 0,
@@ -36,6 +36,13 @@ const S = {
 };
 
 const now = () => Date.now();
+
+function siteLabel(site) {
+  if (site === 'yt') return 'YouTube';
+  if (site === 'sp') return 'Spotify';
+  return 'another site';
+}
+
 const isApplying = () => Date.now() < S.applyingUntil;
 const markApplying = (ms = 1500) => {
   S.applyingUntil = Date.now() + ms;
@@ -179,7 +186,7 @@ function applySession(state) {
   if (S.peers === 0 && previousPeers > 0) {
     S.remote = null;
     S.away = false;
-    S.otherSite = false;
+    S.otherSite = null;
   }
 
   ensureUI();
@@ -188,7 +195,7 @@ function applySession(state) {
   if (previousRole !== S.role) {
     S.remote = null;
     S.away = false;
-    S.otherSite = false;
+    S.otherSite = null;
     if (S.role === 'listener') requestState();
   }
 
@@ -207,7 +214,7 @@ function teardown() {
   S.station = null;
   S.media = null;
   S.away = false;
-  S.otherSite = false;
+  S.otherSite = null;
   if (S.ui) {
     S.ui.root.remove();
     S.ui = null;
@@ -227,7 +234,7 @@ function onPeerMessage(data) {
   if (data.t === 'away') {
     if (S.role === 'listener' && S.remote) {
       S.away = true;
-      S.otherSite = false;
+      S.otherSite = null;
       renderUI();
     }
     return;
@@ -235,9 +242,9 @@ function onPeerMessage(data) {
 
   if (data.t !== 'state' || S.role !== 'listener' || S.conflict) return;
 
-  // A YouTube host has nothing in common with a radio listener.
+  // A YouTube or Spotify host has nothing in common with a radio listener.
   if (data.site && data.site !== SITE) {
-    S.otherSite = true;
+    S.otherSite = data.site;
     S.remote = null;
     S.away = false;
     renderUI();
@@ -252,7 +259,7 @@ function onPeerMessage(data) {
   };
   S.remote = remote;
   S.away = false;
-  S.otherSite = false;
+  S.otherSite = null;
 
   if (remote.s && remote.s !== currentStation()) {
     maybeNavigate(remote.s, remote.title);
@@ -307,6 +314,73 @@ function findStationLink(path, title) {
   return titleMatch;
 }
 
+function findSearchNav() {
+  const candidates = document.querySelectorAll(
+    'a[role="button"], button, [role="button"]',
+  );
+  for (const element of candidates) {
+    if (element.closest('.la-root')) continue;
+    const label = normalizeStationName(element.getAttribute('aria-label'));
+    const text = normalizeStationName(element.textContent);
+    if (label === 'search' || text === 'search') return element;
+  }
+  return null;
+}
+
+function fillSearch(input, query) {
+  input.focus();
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+  if (setter) setter.call(input, query);
+  else input.value = query;
+  input.dispatchEvent(new Event('input', {bubbles: true}));
+  input.dispatchEvent(new Event('change', {bubbles: true}));
+}
+
+function clickStationLink(path, link) {
+  markApplying(4000);
+  link.click();
+  setTimeout(() => {
+    if (S.role !== 'listener' || !S.remote) return;
+    if (S.remote.s !== path || currentStation() === path) return;
+    location.assign(path);
+  }, 5000);
+}
+
+// When the station is not in any list this page has rendered, use Radio
+// Garden's own Search route and click the matching row. That is still a
+// client-side navigation, so the document (and its user activation) survives.
+// If the search UI never yields a match, fall back to a full page load.
+function trySearchNavigation(path, title = '') {
+  const wanted = String(title || '').trim();
+  if (!wanted) return false;
+
+  const deadline = Date.now() + 6000;
+  findSearchNav()?.click();
+
+  const step = () => {
+    if (S.role !== 'listener' || !S.remote) return;
+    if (Date.now() > deadline) {
+      location.assign(path);
+      return;
+    }
+
+    const input = document.querySelector('input[type="search"]');
+    if (input) {
+      if (input.value.trim() !== wanted) fillSearch(input, wanted);
+      const link = findStationLink(path, wanted);
+      if (link) {
+        clickStationLink(path, link);
+        return;
+      }
+    }
+
+    setTimeout(step, 250);
+  };
+
+  setTimeout(step, 100);
+  return true;
+}
+
 function maybeNavigate(path, title = '') {
   if (S.role !== 'listener' || !path) return;
   if (!LISTEN_PATH.test(path)) return;
@@ -320,15 +394,11 @@ function maybeNavigate(path, title = '') {
   // can start without the autoplay prompt that a reload would force.
   const link = findStationLink(path, title);
   if (link) {
-    markApplying(4000);
-    link.click();
-    setTimeout(() => {
-      if (S.role !== 'listener' || !S.remote) return;
-      if (S.remote.s !== path || currentStation() === path) return;
-      location.assign(path);
-    }, 5000);
+    clickStationLink(path, link);
     return;
   }
+
+  if (trySearchNavigation(path, title)) return;
 
   location.assign(path);
 }
@@ -608,7 +678,7 @@ function updatePill() {
       text = 'Listening · connecting…';
       tone = 'wait';
     } else if (S.otherSite) {
-      text = 'Host is listening on YouTube';
+      text = `Host is on ${siteLabel(S.otherSite)}`;
       tone = 'wait';
     } else if (S.away) {
       text = 'Host left the radio';
@@ -788,6 +858,12 @@ setInterval(() => {
 setInterval(() => {
   if (S.role === 'host' && !S.conflict && S.peers > 0) sendFullState();
 }, 2000);
+
+// Keeps a Firefox background event page awake while this tab is in a room.
+setInterval(() => {
+  if (!S.role) return;
+  post({type: 'ping'}).catch(() => {});
+}, 15_000);
 
 post({type: 'hello'})
   .then((response) => {

@@ -1,11 +1,12 @@
-Jamming Larrys — YouTube & Radio Garden
-=======================================
+Jamming Larrys — YouTube, Radio Garden & Spotify
+================================================
 
-A Chrome extension that keeps YouTube or Radio Garden playback in sync between
-two people. One person hosts; everyone else follows. No accounts, no server.
+A Chrome and Firefox extension that keeps YouTube, Radio Garden or Spotify
+playback in sync between two people. One person hosts; everyone else follows.
+No accounts of our own, no server.
 
-INSTALL
--------
+INSTALL — CHROME (OR EDGE / BRAVE)
+----------------------------------
 1. Unzip this folder somewhere permanent. Chrome loads the extension from
    this folder every time it starts, so do not delete or move it afterwards.
 2. Open chrome://extensions in Chrome.
@@ -13,30 +14,57 @@ INSTALL
 4. Click "Load unpacked" and pick this folder (the one containing manifest.json).
 5. Optional: click the puzzle-piece icon and pin "Jamming Larrys".
 
-Requires Chrome 116 or newer (or a Chromium-based browser such as Edge/Brave).
+Requires Chrome 121 or newer (or a Chromium-based browser such as Edge/Brave).
+
+INSTALL — FIREFOX
+-----------------
+1. Unzip this folder somewhere permanent and keep it there.
+2. Open about:debugging#/runtime/this-firefox in Firefox.
+3. Click "Load Temporary Add-on…".
+4. Select manifest.json in this folder.
+5. Optional: pin "Jamming Larrys" from the extensions menu.
+
+Requires Firefox 128 or newer. Firefox only loads unpacked add-ons temporarily:
+repeat these steps after Firefox restarts (or use a signed build for a
+permanent install).
 
 USE
 ---
-1. Both of you open the same site: a YouTube video, or a Radio Garden station.
+1. Both of you open the same site: a YouTube video, a Radio Garden station, or
+   open.spotify.com in the browser.
 2. One person clicks the extension icon and then "Host". A six-character room
    code appears.
 3. The other person clicks "Listen", types the code, and presses Join.
 4. When the status pill says "in sync", the host's play, pause, seek, speed,
-   video and station changes are mirrored automatically.
+   video, station and track changes are mirrored automatically.
 
-Both people must use the same site: YouTube for video, Radio Garden for radio.
-A listener on the other site is told which site the host is on instead of
-trying to sync.
+Both people must use the same site: YouTube for video, Radio Garden for radio,
+or Spotify for music. A listener on another site is told which site the host is
+on instead of trying to sync.
 
 Share the room code privately: anyone with the code and this extension can join.
+
+SPOTIFY NOTES
+-------------
+- Both people must be signed in at open.spotify.com. The host must play music
+  in the browser's web player tab; the desktop app, mobile app and Spotify
+  Connect devices are not visible to the extension.
+- Spotify Free works, but ads are served separately to each account and are not
+  synced. While an ad break is detected the pill shows an ad break, syncing
+  pauses, and the listener snaps back to the host's position when music resumes.
+- Spotify sync drives the web player's page controls, not the Spotify API. If
+  Spotify changes its page layout, sync may need an extension update.
+- The listener's own queue, shuffle and repeat settings are not changed; only
+  the current track, play/pause and position are mirrored.
 
 RADIO GARDEN NOTES
 ------------------
 - Radio Garden is live radio: there is no seeking, and resuming after a pause
   joins the broadcast at its live edge.
-- Station changes try to switch in place. When the tab has to reload, the
-  browser may require one click — on "Tap to start the radio" or anywhere on
-  the page — before audio begins.
+- Station changes try to switch in place, using the station list or Radio
+  Garden's Search page. When the tab has to reload, the browser may require one
+  click — on "Tap to start the radio" or anywhere on the page — before audio
+  begins.
 - Leave the station playing on the host tab; the pill shows the connection.
 
 TROUBLESHOOTING
@@ -45,6 +73,10 @@ TROUBLESHOOTING
   or try a different network.
 - "Direct connection failed": one side is likely behind a strict NAT, VPN or
   corporate firewall that blocks WebRTC. A TURN server is required there.
-- Listener audio blocked: click "Tap to resume playback" (YouTube) or "Tap to
-  start the radio" (Radio Garden) on the page, or click anywhere on the page.
-- Ads on the listener can cause a brief jump; sync corrects itself afterwards.
+- Listener audio blocked: click "Tap to resume playback" (YouTube), "Tap to
+  start the radio" (Radio Garden) or "Tap to start Spotify" on the page, or
+  click anywhere on the page.
+- Spotify pill says "log in to Spotify": sign in at open.spotify.com in that
+  browser, then reload the tab.
+- Ads on either account can cause a brief jump or desync; Spotify sync resumes
+  and corrects itself when music comes back.

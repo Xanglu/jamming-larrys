@@ -1,4 +1,4 @@
-/* Overlay shown on YouTube and Radio Garden pages while a session is active. */
+/* Overlay shown on YouTube, Radio Garden and Spotify pages while a session is active. */
 
 .la-root {
   position: fixed;
@@ -18,6 +18,12 @@
 .la-root.la-site-yt {
   top: auto;
   bottom: 16px;
+}
+
+/* Spotify's now-playing bar fills the bottom of the window; sit just above it. */
+.la-root.la-site-sp {
+  top: auto;
+  bottom: 104px;
 }
 
 .la-pill {

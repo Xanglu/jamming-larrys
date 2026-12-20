@@ -19,8 +19,11 @@ TOP_DIR = "jamming-larrys"
 ALWAYS = [
     "manifest.json",
     "background.js",
+    "compat.js",
+    "engine.js",
     "content.js",
     "content-radio.js",
+    "content-spotify.js",
     "rg-bridge.js",
     "content.css",
     "offscreen.html",
